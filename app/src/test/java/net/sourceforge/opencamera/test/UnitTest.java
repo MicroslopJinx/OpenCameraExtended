@@ -3,6 +3,7 @@ package net.sourceforge.opencamera.test;
 import android.media.CamcorderProfile;
 
 import net.sourceforge.opencamera.MyApplicationInterface;
+import net.sourceforge.opencamera.PanoramaProcessorException;
 import net.sourceforge.opencamera.Preshots;
 import net.sourceforge.opencamera.SaveLocationHandler;
 import net.sourceforge.opencamera.cameracontroller.CameraController;
@@ -515,6 +516,13 @@ public class UnitTest {
             CameraController.Size chosen_size = MyApplicationInterface.choosePanoramaResolution(sizes);
             assertEquals(chosen_size, new CameraController.Size(3456, 3456));
         }
+    }
+
+    @Test
+    public void testPanoramaProcessorExceptionCodes() {
+        assertEquals(0, PanoramaProcessorException.INVALID_N_IMAGES);
+        assertEquals(1, PanoramaProcessorException.UNEQUAL_SIZES);
+        assertEquals(2, PanoramaProcessorException.FAILED_TO_CROP);
     }
 
 	/*@Test
