@@ -1565,6 +1565,7 @@ public class DrawPreview {
                     photoMode == MyApplicationInterface.PhotoMode.DRO ||
                             photoMode == MyApplicationInterface.PhotoMode.HDR ||
                             photoMode == MyApplicationInterface.PhotoMode.Panorama ||
+                            photoMode == MyApplicationInterface.PhotoMode.SuperPanorama ||
                             photoMode == MyApplicationInterface.PhotoMode.ExpoBracketing ||
                             //photoMode == MyApplicationInterface.PhotoMode.FocusBracketing ||
                             photoMode == MyApplicationInterface.PhotoMode.FastBurst ||
@@ -1582,7 +1583,7 @@ public class DrawPreview {
                 p.setAlpha(255);
                 Bitmap bitmap = photoMode == MyApplicationInterface.PhotoMode.DRO ? dro_bitmap :
                         photoMode == MyApplicationInterface.PhotoMode.HDR ? hdr_bitmap :
-                                photoMode == MyApplicationInterface.PhotoMode.Panorama ? panorama_bitmap :
+                                (photoMode == MyApplicationInterface.PhotoMode.Panorama || photoMode == MyApplicationInterface.PhotoMode.SuperPanorama) ? panorama_bitmap :
                                     photoMode == MyApplicationInterface.PhotoMode.ExpoBracketing ? expo_bitmap :
                                             //photoMode == MyApplicationInterface.PhotoMode.FocusBracketing ? focus_bracket_bitmap :
                                                     photoMode == MyApplicationInterface.PhotoMode.FastBurst ? burst_bitmap :
@@ -2436,7 +2437,7 @@ public class DrawPreview {
         boolean system_orientation_portrait = system_orientation == MainActivity.SystemOrientation.PORTRAIT;
         boolean has_level_angle = preview.hasLevelAngle();
         boolean actual_show_angle_line_pref;
-        if( photoMode == MyApplicationInterface.PhotoMode.Panorama ) {
+        if( photoMode == MyApplicationInterface.PhotoMode.Panorama || photoMode == MyApplicationInterface.PhotoMode.SuperPanorama ) {
             // in panorama mode, we should the level iff we aren't taking the panorama photos
             actual_show_angle_line_pref = !main_activity.getApplicationInterface().getGyroSensor().isRecording();
         }
@@ -3143,80 +3144,110 @@ public class DrawPreview {
 
         if( enable_gyro_target_spot && camera_controller != null ) {
             GyroSensor gyroSensor = main_activity.getApplicationInterface().getGyroSensor();
-            if( gyroSensor.isRecording() ) {
+            if( gyroSensor.isRecording() && !gyro_directions.isEmpty() ) {
                 MainActivity.SystemOrientation system_orientation = main_activity.getSystemOrientation();
                 boolean system_orientation_portrait = system_orientation == MainActivity.SystemOrientation.PORTRAIT;
+                boolean system_orientation_reverse_landscape = system_orientation == MainActivity.SystemOrientation.REVERSE_LANDSCAPE;
+
+                updateCachedViewAngles(time_ms); // ensure view_angle_x_preview, view_angle_y_preview are computed and up to date
+                float camera_angle_x, camera_angle_y;
+                if( system_orientation_portrait ) {
+                    //noinspection SuspiciousNameCombination
+                    camera_angle_x = this.view_angle_y_preview;
+                    //noinspection SuspiciousNameCombination
+                    camera_angle_y = this.view_angle_x_preview;
+                }
+                else {
+                    camera_angle_x = this.view_angle_x_preview;
+                    camera_angle_y = this.view_angle_y_preview;
+                }
+                float angle_scale_x = (float) (canvas.getWidth() / (2.0 * Math.tan(Math.toRadians((camera_angle_x / 2.0)))));
+                float angle_scale_y = (float) (canvas.getHeight() / (2.0 * Math.tan(Math.toRadians((camera_angle_y / 2.0)))));
+                angle_scale_x *= preview.getZoomRatio();
+                angle_scale_y *= preview.getZoomRatio();
+
+                p.setColor(Color.WHITE);
+                drawGyroSpot(canvas, 0.0f, 0.0f, -1.0f, 0.0f, 48, true); // draw spot for the centre of the screen, to help the user orient the device
+
+                boolean show_upright_warning = false;
                 for(float [] gyro_direction : gyro_directions) {
                     gyroSensor.getRelativeInverseVector(transformed_gyro_direction, gyro_direction);
                     gyroSensor.getRelativeInverseVector(transformed_gyro_direction_up, gyro_direction_up);
-                    // note that although X of gyro_direction represents left to right on the device, because we're in landscape mode,
-                    // this is y coordinates on the screen
-                    float angle_x, angle_y;
+
+                    // Map local device sensor axes (+X right, +Y top, -Z out back camera) to canvas (+X right, +Y down)
+                    float cam_right, cam_down;
                     if( system_orientation_portrait ) {
-                        angle_x = (float)Math.asin(transformed_gyro_direction[0]);
-                        angle_y = - (float)Math.asin(transformed_gyro_direction[1]);
+                        cam_right = transformed_gyro_direction[0];
+                        cam_down = -transformed_gyro_direction[1];
+                    }
+                    else if( system_orientation_reverse_landscape ) {
+                        cam_right = transformed_gyro_direction[1];
+                        cam_down = transformed_gyro_direction[0];
                     }
                     else {
-                        angle_x = - (float)Math.asin(transformed_gyro_direction[1]);
-                        angle_y = - (float)Math.asin(transformed_gyro_direction[0]);
+                        cam_right = -transformed_gyro_direction[1];
+                        cam_down = -transformed_gyro_direction[0];
                     }
-                    if( Math.abs(angle_x) < 0.5f*Math.PI && Math.abs(angle_y) < 0.5f*Math.PI ) {
-                        updateCachedViewAngles(time_ms); // ensure view_angle_x_preview, view_angle_y_preview are computed and up to date
-                        float camera_angle_x, camera_angle_y;
-                        if( system_orientation_portrait ) {
-                            //noinspection SuspiciousNameCombination
-                            camera_angle_x = this.view_angle_y_preview;
-                            //noinspection SuspiciousNameCombination
-                            camera_angle_y = this.view_angle_x_preview;
+                    float cam_forward = -transformed_gyro_direction[2];
+
+                    float distance_x, distance_y;
+                    if( cam_forward > 1.0e-3f ) {
+                        // Exact 3D pinhole perspective projection onto forward camera image plane
+                        distance_x = angle_scale_x * (cam_right / cam_forward);
+                        distance_y = angle_scale_y * (cam_down / cam_forward);
+                    }
+                    else {
+                        // Target is >= 90 degrees off-axis (side or behind camera): push dot to screen border
+                        // in the direction of the target instead of ghost-mirroring into the viewfinder!
+                        float dir_mag = (float) Math.hypot(cam_right, cam_down);
+                        float edge_push = Math.max(canvas.getWidth(), canvas.getHeight());
+                        if( dir_mag > 1.0e-4f ) {
+                            distance_x = edge_push * (cam_right / dir_mag);
+                            distance_y = edge_push * (cam_down / dir_mag);
                         }
                         else {
-                            camera_angle_x = this.view_angle_x_preview;
-                            camera_angle_y = this.view_angle_y_preview;
+                            distance_x = edge_push;
+                            distance_y = 0.0f;
                         }
-                        float angle_scale_x = (float) (canvas.getWidth() / (2.0 * Math.tan(Math.toRadians((camera_angle_x / 2.0)))));
-                        float angle_scale_y = (float) (canvas.getHeight() / (2.0 * Math.tan(Math.toRadians((camera_angle_y / 2.0)))));
-                        angle_scale_x *= preview.getZoomRatio();
-                        angle_scale_y *= preview.getZoomRatio();
-                        float distance_x = angle_scale_x * (float) Math.tan(angle_x); // angle_scale is already in pixels rather than dps
-                        float distance_y = angle_scale_y * (float) Math.tan(angle_y); // angle_scale is already in pixels rather than dps
-                        p.setColor(Color.WHITE);
-                        drawGyroSpot(canvas, 0.0f, 0.0f, -1.0f, 0.0f, 48, true); // draw spot for the centre of the screen, to help the user orient the device
-                        p.setColor(Color.BLUE);
-                        float dir_x = -transformed_gyro_direction_up[1];
-                        float dir_y = -transformed_gyro_direction_up[0];
-                        drawGyroSpot(canvas, distance_x, distance_y, dir_x, dir_y, 45, false);
-					/*{
-						// for debug only, draw the gyro spot that isn't calibrated with the accelerometer
-						gyroSensor.getRelativeInverseVectorGyroOnly(transformed_gyro_direction, gyro_direction);
-						gyroSensor.getRelativeInverseVectorGyroOnly(transformed_gyro_direction_up, gyro_direction_up);
-						p.setColor(Color.YELLOW);
-						angle_x = - (float)Math.asin(transformed_gyro_direction[1]);
-						angle_y = - (float)Math.asin(transformed_gyro_direction[0]);
-						distance_x = angle_scale_x * (float) Math.tan(angle_x); // angle_scale is already in pixels rather than dps
-						distance_y = angle_scale_y * (float) Math.tan(angle_y); // angle_scale is already in pixels rather than dps
-						dir_x = -transformed_gyro_direction_up[1];
-						dir_y = -transformed_gyro_direction_up[0];
-						drawGyroSpot(canvas, distance_x, distance_y, dir_x, dir_y, 45);
-					}*/
                     }
 
-                    // show indicator for not being "upright", but only if tilt angle is within 20 degrees
-                    if( gyroSensor.isUpright() != 0 && Math.abs(angle_x) <= 20.0f*0.0174532925199f ) {
-                        //applicationInterface.drawTextWithBackground(canvas, p, "not upright", Color.WHITE, Color.BLACK, canvas.getWidth()/2, canvas.getHeight()/2, MyApplicationInterface.Alignment.ALIGNMENT_CENTRE, null, true);
+                    p.setColor(Color.BLUE);
+                    float dir_x = -transformed_gyro_direction_up[1];
+                    float dir_y = -transformed_gyro_direction_up[0];
+                    drawGyroSpot(canvas, distance_x, distance_y, dir_x, dir_y, 45, false);
+
+                    float angle_x = (float) Math.atan2(cam_right, cam_forward);
+                    float angle_y = (float) Math.atan2(cam_down, cam_forward);
+                    if( gyroSensor.isUpright() != 0 && cam_forward > 0.0f &&
+                            Math.abs(angle_x) <= 20.0f*0.0174532925199f &&
+                            Math.abs(angle_y) <= 20.0f*0.0174532925199f ) {
+                        show_upright_warning = true;
+                    }
+                }
+
+                if( photoMode == MyApplicationInterface.PhotoMode.SuperPanorama ) {
+                    String progress_str = applicationInterface.getSuperPanoramaProgressText();
+                    if( progress_str != null ) {
                         canvas.save();
                         canvas.rotate(ui_rotation, canvas.getWidth()/2.0f, canvas.getHeight()/2.0f);
-                        final int icon_size = (int) (64 * scale_dp + 0.5f); // convert dps to pixels
-                        final int cy_offset = (int) (80 * scale_dp + 0.5f); // convert dps to pixels
-                        int cx = canvas.getWidth()/2, cy = canvas.getHeight()/2 - cy_offset;
-                        icon_dest.set(cx - icon_size/2, cy - icon_size/2, cx + icon_size/2, cy + icon_size/2);
-					/*p.setStyle(Paint.Style.FILL);
-					p.setColor(Color.BLACK);
-					p.setAlpha(64);
-					canvas.drawRect(icon_dest, p);
-					p.setAlpha(255);*/
-                        canvas.drawBitmap(gyroSensor.isUpright() > 0 ? rotate_left_bitmap : rotate_right_bitmap, null, icon_dest, p);
+                        int text_y_offset = (int) (72 * scale_dp + 0.5f);
+                        applicationInterface.drawTextWithBackground(canvas, p, progress_str, Color.WHITE, Color.BLACK,
+                                canvas.getWidth()/2, canvas.getHeight()/2 + text_y_offset,
+                                MyApplicationInterface.Alignment.ALIGNMENT_CENTRE);
                         canvas.restore();
                     }
+                }
+
+                // show indicator for not being "upright", when within 20 degrees of a forward target
+                if( show_upright_warning ) {
+                    canvas.save();
+                    canvas.rotate(ui_rotation, canvas.getWidth()/2.0f, canvas.getHeight()/2.0f);
+                    final int icon_size = (int) (64 * scale_dp + 0.5f); // convert dps to pixels
+                    final int cy_offset = (int) (80 * scale_dp + 0.5f); // convert dps to pixels
+                    int cx = canvas.getWidth()/2, cy = canvas.getHeight()/2 - cy_offset;
+                    icon_dest.set(cx - icon_size/2, cy - icon_size/2, cx + icon_size/2, cy + icon_size/2);
+                    canvas.drawBitmap(gyroSensor.isUpright() > 0 ? rotate_left_bitmap : rotate_right_bitmap, null, icon_dest, p);
+                    canvas.restore();
                 }
             }
         }

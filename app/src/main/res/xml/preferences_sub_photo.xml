@@ -160,6 +160,26 @@
         android:defaultValue="360"
         />
 
+    <!--  if we move this to another PreferenceGroup, we should update code to remove this Preference -->
+    <ListPreference
+        android:key="preference_super_panorama_grid"
+        android:title="@string/preference_super_panorama_grid"
+        android:summary="@string/preference_super_panorama_grid_summary"
+        android:entries="@array/preference_super_panorama_grid_entries"
+        android:entryValues="@array/preference_super_panorama_grid_values"
+        android:defaultValue="3x3"
+        />
+
+    <!--  if we move this to another PreferenceGroup, we should update code to remove this Preference -->
+    <ListPreference
+        android:key="preference_super_panorama_resolution"
+        android:title="@string/preference_super_panorama_resolution"
+        android:summary="@string/preference_super_panorama_resolution_summary"
+        android:entries="@array/preference_super_panorama_resolution_entries"
+        android:entryValues="@array/preference_super_panorama_resolution_values"
+        android:defaultValue="auto"
+        />
+
     <ListPreference
         android:key="preference_front_camera_mirror"
         android:title="@string/preference_front_camera_mirror"

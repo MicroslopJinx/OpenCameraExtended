@@ -1002,6 +1002,36 @@
         <item>330</item>
         <item>360</item>
     </string-array>
+    <string-array name="preference_super_panorama_grid_entries">
+        <item>2 x 2</item>
+        <item>3 x 3</item>
+        <item>3 x 4</item>
+        <item>4 x 4</item>
+        <item>3 x 5</item>
+        <item>5 x 5</item>
+    </string-array>
+    <string-array name="preference_super_panorama_grid_values">
+        <item>2x2</item>
+        <item>3x3</item>
+        <item>3x4</item>
+        <item>4x4</item>
+        <item>3x5</item>
+        <item>5x5</item>
+    </string-array>
+    <string-array name="preference_super_panorama_resolution_entries" xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+        <item>Auto (Max System RAM)</item>
+        <item>Standard (1x)</item>
+        <item>High (1.5x)</item>
+        <item>Ultra (2x)</item>
+        <item>Extreme (2.5x)</item>
+    </string-array>
+    <string-array name="preference_super_panorama_resolution_values">
+        <item>auto</item>
+        <item>1.0</item>
+        <item>1.5</item>
+        <item>2.0</item>
+        <item>2.5</item>
+    </string-array>
     <string-array name="preference_immersive_mode_entries">
         <item>@string/preference_immersive_mode_off</item>
         <item>@string/preference_immersive_mode_navigation</item>

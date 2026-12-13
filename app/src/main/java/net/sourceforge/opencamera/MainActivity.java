@@ -3773,7 +3773,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         // n.b., preview.setImmersiveMode() is called from onSystemUiVisibilityChange()
 
         // don't allow the kitkat-style immersive mode for panorama mode (problem that in "full" immersive mode, the gyro spot can't be seen - we could fix this, but simplest to just disallow)
-        boolean enable_immersive = on && usingKitKatImmersiveMode() && applicationInterface.getPhotoMode() != MyApplicationInterface.PhotoMode.Panorama;
+        boolean enable_immersive = on && usingKitKatImmersiveMode() && !applicationInterface.isPanoramaMode();
         if( MyDebug.LOG )
             Log.d(TAG, "enable_immersive?: " + enable_immersive);
 
@@ -4896,7 +4896,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         if( MyDebug.LOG )
             Log.d(TAG, "takePicture");
 
-        if( applicationInterface.getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama ) {
+        if( applicationInterface.isPanoramaMode() ) {
             if( preview.isTakingPhoto() ) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "ignore whilst taking panorama photo");
@@ -4921,7 +4921,9 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                     @Override
                     public void run() {
                         applicationInterface.startPanorama();
-                        takePicturePressed(photo_snapshot_f, false);
+                        if( applicationInterface.getPhotoMode() != MyApplicationInterface.PhotoMode.SuperPanorama ) {
+                            takePicturePressed(photo_snapshot_f, false);
+                        }
                     }
                 });
                 return;
@@ -4930,6 +4932,9 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                 if( MyDebug.LOG )
                     Log.d(TAG, "start panorama");
                 applicationInterface.startPanorama();
+                if( applicationInterface.getPhotoMode() == MyApplicationInterface.PhotoMode.SuperPanorama ) {
+                    return;
+                }
             }
         }
 
@@ -5708,7 +5713,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     public boolean supportsAutoStabilise() {
         if( applicationInterface.isRawOnly() )
             return false; // if not saving JPEGs, no point having auto-stabilise mode, as it won't affect the RAW images
-        if( applicationInterface.getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama )
+        if( applicationInterface.isPanoramaMode() )
             return false; // not supported in panorama mode
         return this.supports_auto_stabilise;
     }
@@ -5921,6 +5926,9 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             case Panorama:
                 photo_mode_string = getResources().getString(R.string.photo_mode_panorama_full);
                 break;
+            case SuperPanorama:
+                photo_mode_string = getResources().getString(R.string.photo_mode_super_panorama_full);
+                break;
             case X_Auto:
                 photo_mode_string = getResources().getString(R.string.photo_mode_x_auto_full);
                 break;
@@ -6075,7 +6083,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             }
         }
         else {
-            if( photo_mode == MyApplicationInterface.PhotoMode.Panorama ) {
+            if( applicationInterface.isPanoramaMode() ) {
                 // don't show resolution in panorama mode
                 toast_string = "";
             }
@@ -6155,7 +6163,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             MyDebug.logStackTrace(TAG, "failed to get info from camera controller", e);
         }
         String lock_orientation = applicationInterface.getLockOrientationPref();
-        if( !lock_orientation.equals("none") && photo_mode != MyApplicationInterface.PhotoMode.Panorama ) {
+        if( !lock_orientation.equals("none") && !applicationInterface.isPanoramaMode() ) {
             // panorama locks to portrait, but don't want to display that in the toast
             String [] entries_array = getResources().getStringArray(R.array.preference_lock_orientation_entries);
             String [] values_array = getResources().getStringArray(R.array.preference_lock_orientation_values);
@@ -6167,7 +6175,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             }
         }
         String timer = sharedPreferences.getString(PreferenceKeys.TimerPreferenceKey, "0");
-        if( !timer.equals("0") && photo_mode != MyApplicationInterface.PhotoMode.Panorama ) {
+        if( !timer.equals("0") && !applicationInterface.isPanoramaMode() ) {
             String [] entries_array = getResources().getStringArray(R.array.preference_timer_entries);
             String [] values_array = getResources().getStringArray(R.array.preference_timer_values);
             int index = Arrays.asList(values_array).indexOf(timer);
@@ -6321,7 +6329,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     private void initGyroSensors() {
         if( MyDebug.LOG )
             Log.d(TAG, "initGyroSensors");
-        if( applicationInterface.getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama ) {
+        if( applicationInterface.isPanoramaMode() ) {
             applicationInterface.getGyroSensor().enableSensors();
         }
         else {

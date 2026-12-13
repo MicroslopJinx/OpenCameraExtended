@@ -65,6 +65,8 @@ public class GyroSensor implements SensorEventListener {
     private TargetCallback targetCallback;
     private boolean has_lastTargetAngle;
     private float lastTargetAngle;
+    private int lastTargetIndx = -1;
+    private long inTargetSinceMs;
     private int is_upright; // if hasTarget==true, this stores whether the "upright" orientation of the device is close enough to the orientation when recording was started: 0 for yes, otherwise -1 for too anti-clockwise, +1 for too clockwise
 
     GyroSensor(Context context) {
@@ -170,9 +172,9 @@ public class GyroSensor implements SensorEventListener {
         }
 
         if( mSensor != null )
-            mSensorManager.registerListener(this, mSensor, SensorManager.SENSOR_DELAY_UI);
+            mSensorManager.registerListener(this, mSensor, SensorManager.SENSOR_DELAY_GAME);
         if( mSensorAccel != null )
-            mSensorManager.registerListener(this, mSensorAccel, SensorManager.SENSOR_DELAY_UI);
+            mSensorManager.registerListener(this, mSensorAccel, SensorManager.SENSOR_DELAY_GAME);
     }
 
     void disableSensors() {
@@ -204,6 +206,7 @@ public class GyroSensor implements SensorEventListener {
 
     void setTarget(float target_x, float target_y, float target_z, float targetAngle, float uprightAngleTol, float tooFarAngle, TargetCallback targetCallback) {
         this.hasTarget = true;
+        this.targetAchieved = false;
         this.targetVectors.clear();
         addTarget(target_x, target_y, target_z);
         this.targetAngle = targetAngle;
@@ -212,6 +215,8 @@ public class GyroSensor implements SensorEventListener {
         this.targetCallback = targetCallback;
         this.has_lastTargetAngle = false;
         this.lastTargetAngle = 0.0f;
+        this.lastTargetIndx = -1;
+        this.inTargetSinceMs = 0L;
     }
 
     void addTarget(float target_x, float target_y, float target_z) {
@@ -221,10 +226,13 @@ public class GyroSensor implements SensorEventListener {
 
     void clearTarget() {
         this.hasTarget = false;
+        this.targetAchieved = false;
         this.targetVectors.clear();
         this.targetCallback = null;
         this.has_lastTargetAngle = false;
         this.lastTargetAngle = 0.0f;
+        this.lastTargetIndx = -1;
+        this.inTargetSinceMs = 0L;
     }
 
     void disableTargetCallback() {
@@ -539,72 +547,107 @@ public class GyroSensor implements SensorEventListener {
                 float uy = tempVector[1];
                 float uz = tempVector[2];
 
-                // project up vector into plane perpendicular to targetVector
-                // v' = v - (v.n)n
-                float u_dot_n = ux * targetVector[0] + uy * targetVector[1] + uz * targetVector[2];
-                float p_ux = ux - u_dot_n * targetVector[0];
-                float p_uy = uy - u_dot_n * targetVector[1];
-                float p_uz = uz - u_dot_n * targetVector[2];
-                /*if( MyDebug.LOG ) {
-                    Log.d(TAG, "    u: " + ux + " , " + uy + " , " + uz);
-                    Log.d(TAG, "    p_u: " + p_ux + " , " + p_uy + " , " + p_uz);
-                }*/
-                double p_u_mag = Math.sqrt(p_ux*p_ux + p_uy*p_uy + p_uz*p_uz);
-                if( p_u_mag > 1.0e-5 ) {
-                    /*if( MyDebug.LOG ) {
-                        Log.d(TAG, "    p_u norm: " + p_ux/p_u_mag + " , " + p_uy/p_u_mag + " , " + p_uz/p_u_mag);
-                    }*/
-                    // normalise p_u
+                // calculate target's expected up vector in world space, projected into plane perpendicular to targetVector:
+                float ref_p_ux = - targetVector[0] * targetVector[1];
+                float ref_p_uy = 1.0f - targetVector[1] * targetVector[1];
+                float ref_p_uz = - targetVector[2] * targetVector[1];
+                double ref_p_u_mag = Math.sqrt(ref_p_ux * ref_p_ux + ref_p_uy * ref_p_uy + ref_p_uz * ref_p_uz);
+
+                if( ref_p_u_mag > 1.0e-5 ) {
                     //noinspection lossy-conversions
-                    p_ux /= p_u_mag;
-                    //p_uy /= p_u_mag; // commented out as not needed
+                    ref_p_ux /= ref_p_u_mag;
                     //noinspection lossy-conversions
-                    p_uz /= p_u_mag;
+                    ref_p_uy /= ref_p_u_mag;
+                    //noinspection lossy-conversions
+                    ref_p_uz /= ref_p_u_mag;
 
-                    // compute p_u X (0 1 0)
-                    float cx = - p_uz;
-                    float cy = 0.0f;
-                    float cz = p_ux;
-                    /*if( MyDebug.LOG ) {
-                        Log.d(TAG, "    c: " + cx + " , " + cy + " , " + cz);
-                    }*/
-                    float sin_angle_up = (float)Math.sqrt(cx*cx + cy*cy + cz*cz);
-                    float angle_up = (float)Math.asin(sin_angle_up);
+                    // camera's actual up vector projected into plane perpendicular to targetVector:
+                    float u_dot_t = ux * targetVector[0] + uy * targetVector[1] + uz * targetVector[2];
+                    float c_p_ux = ux - u_dot_t * targetVector[0];
+                    float c_p_uy = uy - u_dot_t * targetVector[1];
+                    float c_p_uz = uz - u_dot_t * targetVector[2];
+                    double c_p_u_mag = Math.sqrt(c_p_ux * c_p_ux + c_p_uy * c_p_uy + c_p_uz * c_p_uz);
 
-                    setVector(inVector, 0.0f, 0.0f, -1.0f); // vector pointing behind the device's screen
-                    transformVector(tempVector, currentRotationMatrix, inVector);
+                    if( c_p_u_mag > 1.0e-5 ) {
+                        //noinspection lossy-conversions
+                        c_p_ux /= c_p_u_mag;
+                        //noinspection lossy-conversions
+                        c_p_uy /= c_p_u_mag;
+                        //noinspection lossy-conversions
+                        c_p_uz /= c_p_u_mag;
 
-                    if( Math.abs(angle_up) > this.uprightAngleTol ) {
-                        float dot = cx*tempVector[0] + cy*tempVector[1] + cz*tempVector[2];
-                        is_upright = (dot < 0) ? 1 : -1;
+                        // cross product of camera's projected up vector and reference expected up vector:
+                        float cross_x = c_p_uy * ref_p_uz - c_p_uz * ref_p_uy;
+                        float cross_y = c_p_uz * ref_p_ux - c_p_ux * ref_p_uz;
+                        float cross_z = c_p_ux * ref_p_uy - c_p_uy * ref_p_ux;
+
+                        float sin_roll = (float) Math.sqrt(cross_x * cross_x + cross_y * cross_y + cross_z * cross_z);
+                        float roll_angle = (float) Math.asin(Math.min(1.0f, sin_roll));
+
+                        float effectiveUprightTol = (targetCallback == null) ? (this.uprightAngleTol * 2.0f) : this.uprightAngleTol;
+                        if( roll_angle > effectiveUprightTol ) {
+                            float dot = cross_x * targetVector[0] + cross_y * targetVector[1] + cross_z * targetVector[2];
+                            is_upright = (dot < 0) ? 1 : -1;
+                        }
                     }
                 }
 
+                // Always compute forward camera vector (-Z in device space) regardless of upright vector branch
+                setVector(inVector, 0.0f, 0.0f, -1.0f); // vector pointing behind the device's screen
+                transformVector(tempVector, currentRotationMatrix, inVector);
+
                 float cos_angle = tempVector[0] * targetVector[0] + tempVector[1] * targetVector[1] + tempVector[2] * targetVector[2];
+                cos_angle = Math.max(-1.0f, Math.min(1.0f, cos_angle));
                 float angle = (float)Math.acos(cos_angle);
-                if( is_upright == 0 ) {
-                    /*if( MyDebug.LOG )
-                        Log.d(TAG, "gyro vector angle with target: " + Math.toDegrees(angle) + " degrees");*/
+
+                if( targetCallback == null ) {
+                    // Capture is already in flight after onAchieved(): use hysteresis tolerance so normal hand tremor
+                    // during Camera2 shutter latency doesn't reject the photo and trap the user on the same target circle.
+                    float inFlightAcceptAngle = Math.max(this.targetAngle * 3.0f, (float)Math.toRadians(4.5));
+                    if( is_upright == 0 && angle <= inFlightAcceptAngle ) {
+                        targetAchieved = true;
+                    }
+                }
+                else if( is_upright == 0 ) {
+                    long now_ms = (event.timestamp > 0) ? (event.timestamp / 1000000L) : (System.nanoTime() / 1000000L);
                     if( angle <= targetAngle ) {
                         if( MyDebug.LOG )
                             Log.d(TAG, "    ### achieved target angle: " + Math.toDegrees(angle) + " degrees");
                         targetAchieved = true;
-                        if( targetCallback != null ) {
-                            //targetCallback.onAchieved(indx);
-                            if( has_lastTargetAngle ) {
-                                if( MyDebug.LOG )
-                                    Log.d(TAG, "        last target angle: " + Math.toDegrees(lastTargetAngle) + " degrees");
-                                if( angle > lastTargetAngle ) {
-                                    // started to get worse, so call callback
-                                    targetCallback.onAchieved(indx);
-                                }
-                                // else, don't call callback yet, as we may get closer to the target
-                            }
+
+                        boolean same_target = has_lastTargetAngle && (lastTargetIndx == indx);
+                        if( !same_target ) {
+                            inTargetSinceMs = now_ms;
                         }
-                        // only bother setting the lastTargetAngle if within the target angle - otherwise we'll have problems if there is more than one target set
+
+                        boolean hit_bullseye = angle <= (0.35f * targetAngle);
+                        boolean held_steady = same_target && (now_ms - inTargetSinceMs >= 160L);
+                        boolean passed_minimum = same_target && (angle > lastTargetAngle);
+
+                        if( targetCallback != null && (hit_bullseye || held_steady || passed_minimum) ) {
+                            targetCallback.onAchieved(indx);
+                        }
+
                         has_lastTargetAngle = true;
+                        lastTargetIndx = indx;
                         lastTargetAngle = angle;
                     }
+                    else if( has_lastTargetAngle && lastTargetIndx == indx ) {
+                        // Just exited targetAngle without having fired yet: if still very close, user swept swiftly through apex
+                        if( targetCallback != null && angle <= 1.75f * targetAngle ) {
+                            targetAchieved = true;
+                            targetCallback.onAchieved(indx);
+                        }
+                        has_lastTargetAngle = false;
+                        lastTargetIndx = -1;
+                        inTargetSinceMs = 0L;
+                    }
+                }
+                else if( has_lastTargetAngle && lastTargetIndx == indx ) {
+                    // Lost upright orientation before triggering: reset ratchet state
+                    has_lastTargetAngle = false;
+                    lastTargetIndx = -1;
+                    inTargetSinceMs = 0L;
                 }
 
                 if( angle > tooFarAngle ) {

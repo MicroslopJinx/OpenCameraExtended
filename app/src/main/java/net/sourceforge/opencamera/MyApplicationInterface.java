@@ -23,6 +23,7 @@ import net.sourceforge.opencamera.preview.VideoProfile;
 import net.sourceforge.opencamera.ui.DrawPreview;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
@@ -80,6 +81,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         FastBurst,
         NoiseReduction,
         Panorama,
+        SuperPanorama,
         // camera vendor extensions:
         X_Auto,
         X_HDR,
@@ -96,12 +98,15 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     private final ImageSaver imageSaver;
 
     private final static float panorama_pics_per_screen = 3.33333f;
+    private final static float super_panorama_pics_per_screen = 2.2f;
     private int n_capture_images = 0; // how many calls to onPictureTaken() since the last call to onCaptureStarted()
     private int n_capture_images_raw = 0; // how many calls to onRawPictureTaken() since the last call to onCaptureStarted()
     private int n_panorama_pics = 0;
     public final static int max_panorama_pics_c = 10; // if we increase this, review against memory requirements under MainActivity.supportsPanorama()
     private boolean panorama_pic_accepted; // whether the last panorama picture was accepted, or else needs to be retaken
     private boolean panorama_dir_left_to_right = true; // direction of panorama (set after we've captured two images)
+    private boolean has_capture_started_gyro_matrix = false;
+    private final float [] capture_started_gyro_matrix = new float[9];
 
     private File last_video_file = null;
     private Uri last_video_file_uri = null;
@@ -530,10 +535,79 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return exposure;
     }
 
+    public static int computePanoramaMaxCaptureWidth(boolean is_super_panorama, long total_mem_bytes) {
+        final long GB = 1024L * 1024L * 1024L;
+        if( is_super_panorama ) {
+            if( total_mem_bytes >= 7L * GB ) {
+                return 8192; // unlocks 16MP-50MP (e.g. 8160x6120) sensors on 8GB-12GB+ devices
+            }
+            else if( total_mem_bytes >= 5L * GB ) {
+                return 6144; // unlocks up to ~28MP sensors on 6GB devices
+            }
+            return 4160;
+        }
+        else {
+            // 1D panorama decodes multiple frames simultaneously; allow 16MP 4:3 (4640px) on 8GB+ devices
+            return (total_mem_bytes >= 7L * GB) ? 4640 : 4160;
+        }
+    }
+
+    public static float computeAutoSuperPanoramaResolutionScale(long total_mem_bytes) {
+        final long GB = 1024L * 1024L * 1024L;
+        if( total_mem_bytes >= 10L * GB ) {
+            return 2.0f; // 12GB+ flagships (e.g. Galaxy S24+): 2x linear (4x pixel density)
+        }
+        else if( total_mem_bytes >= 7L * GB ) {
+            return 1.75f; // 8GB devices: ~3x pixel density
+        }
+        else if( total_mem_bytes >= 5L * GB ) {
+            return 1.4f; // 6GB devices: ~2x pixel density
+        }
+        return 1.0f;
+    }
+
+    public long getSystemTotalMemoryBytes() {
+        try {
+            ActivityManager am = (ActivityManager) main_activity.getSystemService(Context.ACTIVITY_SERVICE);
+            if( am != null ) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                return mi.totalMem;
+            }
+        }
+        catch(Exception e) {
+            MyDebug.logStackTrace(TAG, "failed to query system memory", e);
+        }
+        return 0L;
+    }
+
     public static CameraController.Size choosePanoramaResolution(List<CameraController.Size> sizes) {
-        // if we allow panorama with higher resolutions, review against memory requirements under MainActivity.supportsPanorama()
-        // also may need to update the downscaling in the testing code
-        final int max_width_c = 4160;
+        return choosePanoramaResolution(sizes, 4160, false);
+    }
+
+    public static CameraController.Size choosePanoramaResolution(List<CameraController.Size> sizes, int max_width_c, boolean prefer_fast_burst_capable) {
+        if( sizes == null || sizes.isEmpty() ) {
+            return null;
+        }
+        if( prefer_fast_burst_capable ) {
+            // Prefer responsive ZSL/burst-capable sensor streams up to max_width_c when >= 4000px exists,
+            // avoiding slow multi-second quad-bayer remosaic stalls across 16-25 sequential grid shots.
+            CameraController.Size fast_43 = null;
+            for(CameraController.Size size : sizes) {
+                if( size.supports_burst && size.width <= max_width_c ) {
+                    double aspect_ratio = ((double)size.width) / (double)size.height;
+                    if( Math.abs(aspect_ratio - 4.0/3.0) < 1.0e-5 ) {
+                        if( fast_43 == null || size.width > fast_43.width ) {
+                            fast_43 = size;
+                        }
+                    }
+                }
+            }
+            if( fast_43 != null && fast_43.width >= 3840 ) {
+                return fast_43;
+            }
+        }
+
         boolean found = false;
         CameraController.Size best_size = null;
         // find largest width <= max_width_c with aspect ratio 4:3
@@ -573,11 +647,21 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return best_size;
     }
 
+    private CameraController.Size chooseActivePanoramaResolution() {
+        boolean is_super = (getPhotoMode() == PhotoMode.SuperPanorama);
+        long total_mem = getSystemTotalMemoryBytes();
+        int max_w = computePanoramaMaxCaptureWidth(is_super, total_mem);
+        String res_pref = sharedPreferences.getString(PreferenceKeys.SuperPanoramaResolutionPreferenceKey, "auto");
+        // In Extreme (2.5x) mode, also unlock non-burst remosaic 50MP+ streams if exposed by Camera2
+        boolean prefer_fast = is_super && !"2.5".equals(res_pref);
+        return choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false), max_w, prefer_fast);
+    }
+
     @Override
     public Pair<Integer, Integer> getCameraResolutionPref(CameraResolutionConstraints constraints) {
         PhotoMode photo_mode = getPhotoMode();
-        if( photo_mode == PhotoMode.Panorama ) {
-            CameraController.Size best_size = choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false));
+        if( isPanoramaMode() ) {
+            CameraController.Size best_size = chooseActivePanoramaResolution();
             return new Pair<>(best_size.width, best_size.height);
         }
 
@@ -1127,7 +1211,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public String getLockOrientationPref() {
-        if( getPhotoMode() == PhotoMode.Panorama )
+        if( isPanoramaMode() )
             return "portrait"; // for now panorama only supports portrait; update OnScreenIcons.showCycleLockOrientationIcon() if we ever change this
         return sharedPreferences.getString(PreferenceKeys.LockOrientationPreferenceKey, "none");
     }
@@ -1157,7 +1241,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             // pause preview in this mode.
             return false;
         }
-        else if( getPhotoMode() == PhotoMode.Panorama ) {
+        else if( isPanoramaMode() ) {
             // don't pause preview when taking photos for panorama mode
             return false;
         }
@@ -1175,7 +1259,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public boolean getShutterSoundPref() {
-        if( getPhotoMode() == PhotoMode.Panorama )
+        if( isPanoramaMode() )
             return false;
         return sharedPreferences.getBoolean(PreferenceKeys.ShutterSoundPreferenceKey, true);
     }
@@ -1187,7 +1271,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public long getTimerPref() {
-        if( getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama )
+        if( isPanoramaMode() )
             return 0; // don't support timer with panorama
         String timer_value = sharedPreferences.getString(PreferenceKeys.TimerPreferenceKey, "0");
         long timer_delay;
@@ -1203,7 +1287,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public String getRepeatPref() {
-        if( getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama )
+        if( isPanoramaMode() )
             return "1"; // don't support repeat with panorama
         return sharedPreferences.getString(PreferenceKeys.RepeatModePreferenceKey, "1");
     }
@@ -1271,7 +1355,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     }
 
     public boolean getPreShotsPref(PhotoMode photo_mode) {
-        if( main_activity.getPreview().isVideo() || photo_mode == PhotoMode.ExpoBracketing || photo_mode == PhotoMode.FocusBracketing || photo_mode == PhotoMode.Panorama ) {
+        if( main_activity.getPreview().isVideo() || photo_mode == PhotoMode.ExpoBracketing || photo_mode == PhotoMode.FocusBracketing || photo_mode == PhotoMode.Panorama || photo_mode == PhotoMode.SuperPanorama ) {
             // pre-shots not supported for these modes
             // update OnScreenIcons.showPreviewShotsIcon() if we ever change this
             return false;
@@ -1431,7 +1515,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         // even if the queue isn't full, we may apply additional limits
         int n_images_to_save = imageSaver.getNImagesToSave();
         PhotoMode photo_mode = getPhotoMode();
-        if( photo_mode == PhotoMode.FastBurst || photo_mode == PhotoMode.Panorama ) {
+        if( photo_mode == PhotoMode.FastBurst || photo_mode == PhotoMode.Panorama || photo_mode == PhotoMode.SuperPanorama ) {
             // only allow one fast burst at a time, so require queue to be empty
             if( n_images_to_save > 0 ) {
                 if( MyDebug.LOG )
@@ -1762,6 +1846,9 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         boolean panorama = photo_mode_pref.equals("preference_photo_mode_panorama");
         if( panorama && !main_activity.getPreview().isVideo() && main_activity.supportsPanorama() )
             return PhotoMode.Panorama;
+        boolean super_panorama = photo_mode_pref.equals("preference_photo_mode_super_panorama");
+        if( super_panorama && !main_activity.getPreview().isVideo() && main_activity.supportsPanorama() )
+            return PhotoMode.SuperPanorama;
         boolean x_auto = photo_mode_pref.equals("preference_photo_mode_x_auto");
         if( x_auto && !main_activity.getPreview().isVideo() && main_activity.supportsCameraExtension(CameraExtensionCharacteristics.EXTENSION_AUTOMATIC) )
             return PhotoMode.X_Auto;
@@ -1790,7 +1877,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             }
             else {
                 PhotoMode photo_mode = getPhotoMode();
-                if( photo_mode == PhotoMode.NoiseReduction || photo_mode == PhotoMode.HDR || photo_mode == PhotoMode.Panorama )
+                if( photo_mode == PhotoMode.NoiseReduction || photo_mode == PhotoMode.HDR || photo_mode == PhotoMode.Panorama || photo_mode == PhotoMode.SuperPanorama )
                     return false; // not supported for these photo modes
                 // n.b., JPEG R won't be supported by x- extension modes either, although this is automatically handled by Preview
                 return true;
@@ -1916,7 +2003,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public boolean allowZoom() {
-        if( getPhotoMode() == PhotoMode.Panorama && gyroSensor.isRecording() ) {
+        if( isPanoramaMode() && gyroSensor.isRecording() ) {
             // don't allow changing zoom mid-recording in panorama mode to keep FOV consistent across the panorama series!
             return false;
         }
@@ -1996,6 +2083,11 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         cancelPanoramaButton.setVisibility(View.VISIBLE);
         main_activity.getMainUI().closeExposureUI(); // close seekbars if open (popup is already closed when taking a photo)
         // taking the photo will end up calling MainUI.showGUI(), which will hide the other on-screen icons
+
+        if( getPhotoMode() == PhotoMode.SuperPanorama ) {
+            main_activity.getMainUI().showGUI();
+            setNextPanoramaPoint(false);
+        }
     }
 
     /** Ends panorama and submits the panoramic images to be processed.
@@ -2004,7 +2096,9 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         if( MyDebug.LOG )
             Log.d(TAG, "finishPanorama");
 
-        imageSaver.getImageBatchRequest().panorama_dir_left_to_right = this.panorama_dir_left_to_right;
+        if( imageSaver.getImageBatchRequest() != null ) {
+            imageSaver.getImageBatchRequest().panorama_dir_left_to_right = this.panorama_dir_left_to_right;
+        }
 
         stopPanorama(false);
 
@@ -2044,6 +2138,48 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         if( MyDebug.LOG )
             Log.d(TAG, "n_panorama_pics is now: " + n_panorama_pics);
 
+        if( getPhotoMode() == PhotoMode.SuperPanorama ) {
+            Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
+            int C = grid.first;
+            int R = grid.second;
+            int total_steps = C * R;
+
+            if( n_panorama_pics > total_steps ) {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "reached Super Panorama grid limit: " + C + "x" + R);
+                finishPanorama();
+                return;
+            }
+
+            int step_idx = n_panorama_pics - 1;
+            int r = step_idx / C;
+            int c = (r % 2 == 0) ? (step_idx % C) : ((C - 1) - (step_idx % C));
+
+            float c_mid = (C - 1) / 2.0f;
+            float r_mid = (R - 1) / 2.0f;
+
+            float camera_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
+            // Panorama locks capture to portrait orientation: horizontal yaw across the portrait frame spans
+            // the shorter sensor dimension (camera_angle_y), and vertical pitch spans the longer dimension (camera_angle_x).
+            float horiz_fov_deg = Math.min(camera_angle_x, camera_angle_y);
+            float vert_fov_deg = Math.max(camera_angle_x, camera_angle_y);
+            float step_angle_x = horiz_fov_deg / super_panorama_pics_per_screen;
+            float step_angle_y = vert_fov_deg / super_panorama_pics_per_screen;
+
+            float angle_x_deg = (c - c_mid) * step_angle_x;
+            float angle_y_deg = (r_mid - r) * step_angle_y;
+
+            float rad_x = (float) Math.toRadians(angle_x_deg);
+            float rad_y = (float) Math.toRadians(angle_y_deg);
+
+            float x = (float) (Math.sin(rad_x) * Math.cos(rad_y));
+            float y = (float) Math.sin(rad_y);
+            float z = (float) (-Math.cos(rad_x) * Math.cos(rad_y));
+
+            setNextPanoramaPoint(x, y, z);
+            return;
+        }
+
         float target_angle_deg = getPanoramaMaxAnglePref();
         float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
         int total_steps = Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
@@ -2080,14 +2216,12 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         if( MyDebug.LOG )
             Log.d(TAG, "setNextPanoramaPoint : " + x + " , " + y + " , " + z);
 
-        @SuppressWarnings("PointlessArithmeticExpression")
-        final float target_angle = 1.0f * 0.01745329252f;
-        //final float target_angle = 0.5f * 0.01745329252f;
+        boolean is_super = (getPhotoMode() == PhotoMode.SuperPanorama);
+        final float target_angle = (is_super ? 1.8f : 1.0f) * 0.01745329252f;
         // good to not allow too small an angle for upright_angle_tol - as sometimes the device may
         // get in a state where what we think is upright isn't quite right, and frustrating for users
-        // to be told they have to tilt to not be upright
-        final float upright_angle_tol = 3.0f * 0.017452406437f;
-        //final float upright_angle_tol = 2.0f * 0.017452406437f;
+        // to be told they have to tilt to not be upright (especially when pitched up/down in 2D Super Panorama)
+        final float upright_angle_tol = (is_super ? 5.0f : 3.0f) * 0.017452406437f;
         final float too_far_angle = 45.0f * 0.01745329252f;
         gyroSensor.setTarget(x, y, z, target_angle, upright_angle_tol, too_far_angle, new GyroSensor.TargetCallback() {
             @Override
@@ -2104,6 +2238,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                 // the target is still achieved or not (for panorama_pic_accepted).
                 //gyroSensor.clearTarget();
                 gyroSensor.disableTargetCallback();
+                gyroSensor.getRotationMatrix(capture_started_gyro_matrix);
+                has_capture_started_gyro_matrix = true;
                 if( n_panorama_pics == 1 ) {
                     panorama_dir_left_to_right = indx == 0;
                     if( MyDebug.LOG )
@@ -2139,6 +2275,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return panorama_pics_per_screen;
     }
 
+    public static float getSuperPanoramaPicsPerScreen() {
+        return super_panorama_pics_per_screen;
+    }
+
     public float getPanoramaMaxAnglePref() {
         String pref_val = sharedPreferences.getString(PreferenceKeys.PanoramaMaxAnglePreferenceKey, "360");
         try {
@@ -2149,6 +2289,24 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         }
     }
 
+    public Pair<Integer, Integer> getSuperPanoramaGridPref() {
+        String val = sharedPreferences.getString(PreferenceKeys.SuperPanoramaGridPreferenceKey, "3x3");
+        try {
+            String[] parts = val.split("x");
+            int cols = Integer.parseInt(parts[0]);
+            int rows = Integer.parseInt(parts[1]);
+            return new Pair<>(cols, rows);
+        }
+        catch(Exception e) {
+            return new Pair<>(3, 3);
+        }
+    }
+
+    public boolean isPanoramaMode() {
+        PhotoMode photo_mode = getPhotoMode();
+        return photo_mode == PhotoMode.Panorama || photo_mode == PhotoMode.SuperPanorama;
+    }
+
     public int getMaxPanoramaPics() {
         float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
         float target_angle_deg = getPanoramaMaxAnglePref();
@@ -2156,16 +2314,55 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
     }
 
+    public String getSuperPanoramaProgressText() {
+        if( getPhotoMode() != PhotoMode.SuperPanorama || !gyroSensor.isRecording() )
+            return null;
+        Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
+        int total = grid.first * grid.second;
+        int current = Math.max(1, Math.min(total, n_panorama_pics));
+        return current + " / " + total;
+    }
+
+    public float getSuperPanoramaResolutionScalePref() {
+        String val = sharedPreferences.getString(PreferenceKeys.SuperPanoramaResolutionPreferenceKey, "auto");
+        if( "auto".equals(val) ) {
+            return computeAutoSuperPanoramaResolutionScale(getSystemTotalMemoryBytes());
+        }
+        try {
+            float scale = Float.parseFloat(val);
+            return Math.max(1.0f, Math.min(3.0f, scale));
+        }
+        catch(NumberFormatException e) {
+            return computeAutoSuperPanoramaResolutionScale(getSystemTotalMemoryBytes());
+        }
+    }
+
     public boolean isPanoramaWebpOverLimit() {
-        if( getPhotoMode() != PhotoMode.Panorama )
+        PhotoMode photo_mode = getPhotoMode();
+        if( photo_mode != PhotoMode.Panorama && photo_mode != PhotoMode.SuperPanorama )
             return false;
         String image_format = sharedPreferences.getString(PreferenceKeys.ImageFormatPreferenceKey, "preference_image_format_jpeg");
         if( !image_format.equals("preference_image_format_webp") )
             return false;
 
-        CameraController.Size size = choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false));
+        CameraController.Size size = chooseActivePanoramaResolution();
         if( size == null )
             return false;
+
+        if( photo_mode == PhotoMode.SuperPanorama ) {
+            Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
+            int cols = grid.first;
+            int rows = grid.second;
+            float res_scale = getSuperPanoramaResolutionScalePref();
+            int portrait_w = Math.round(Math.min(size.width, size.height) * res_scale);
+            int portrait_h = Math.round(Math.max(size.width, size.height) * res_scale);
+            int step_w = (int)(portrait_w / super_panorama_pics_per_screen);
+            int step_h = (int)(portrait_h / super_panorama_pics_per_screen);
+            int est_w = (cols - 1) * step_w + portrait_w;
+            int est_h = (rows - 1) * step_h + portrait_h;
+            return est_w > 16383 || est_h > 16383;
+        }
+
         int input_width = size.width;
         float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
         float target_angle_deg = getPanoramaMaxAnglePref();
@@ -2965,6 +3162,11 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             Log.d(TAG, "onCaptureStarted");
         n_capture_images = 0;
         n_capture_images_raw = 0;
+        if( isPanoramaMode() && gyroSensor.isRecording() ) {
+            // Snapshot exact device pose at the instant sensor exposure begins (not 300-600ms later after JPEG encode!)
+            gyroSensor.getRotationMatrix(capture_started_gyro_matrix);
+            has_capture_started_gyro_matrix = true;
+        }
         drawPreview.onCaptureStarted();
 
         if( getPhotoMode() == PhotoMode.X_Night ) {
@@ -2992,7 +3194,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             boolean do_in_background = saveInBackground(image_capture_intent);
             imageSaver.finishImageBatch(do_in_background);
         }
-        else if( photo_mode == MyApplicationInterface.PhotoMode.Panorama && gyroSensor.isRecording() ) {
+        else if( isPanoramaMode() && gyroSensor.isRecording() ) {
             if( panorama_pic_accepted ) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "set next panorama point");
@@ -3219,7 +3421,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public void setCameraResolutionPref(int width, int height) {
-        if( getPhotoMode() == PhotoMode.Panorama ) {
+        if( isPanoramaMode() ) {
             // in Panorama mode we'll have set a different resolution to the user setting, so don't want that to then be saved!
             return;
         }
@@ -3573,7 +3775,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         String ghost_image_pref = sharedPreferences.getString(PreferenceKeys.GhostImagePreferenceKey, "preference_ghost_image_off");
 
         int sample_factor = 1;
-        if( !this.getPausePreviewPref() && !ghost_image_pref.equals("preference_ghost_image_last") ) {
+        if( !isPanoramaMode() && !this.getPausePreviewPref() && !ghost_image_pref.equals("preference_ghost_image_last") ) {
             // if pausing the preview, we use the thumbnail also for the preview, so don't downsample
             // similarly for ghosting last image
             // otherwise, we can downsample by 4 to increase performance, without noticeable loss in visual quality (even for the thumbnail animation)
@@ -3612,18 +3814,18 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             }
         }
 
-        if( !main_activity.is_test && photo_mode == PhotoMode.Panorama && gyroSensor.isRecording() && gyroSensor.hasTarget() && !gyroSensor.isTargetAchieved() ) {
+        if( !main_activity.is_test && isPanoramaMode() && gyroSensor.isRecording() && gyroSensor.hasTarget() && !gyroSensor.isTargetAchieved() ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "ignore panorama image as target no longer achieved!");
             // n.b., gyroSensor.hasTarget() will be false if this is the first picture in the panorama series
             panorama_pic_accepted = false;
             success = true; // still treat as success
         }
-        else if( photo_mode == PhotoMode.NoiseReduction || photo_mode == PhotoMode.Panorama ) {
+        else if( photo_mode == PhotoMode.NoiseReduction || isPanoramaMode() ) {
             boolean first_image;
-            if( photo_mode == PhotoMode.Panorama ) {
+            if( isPanoramaMode() ) {
                 panorama_pic_accepted = true;
-                first_image = n_panorama_pics == 0;
+                first_image = (imageSaver.getImageBatchRequest() == null);
             }
             else
                 first_image = n_capture_images == 1;
@@ -3640,7 +3842,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                             break;
                     }
                 }
-                else if( photo_mode == PhotoMode.Panorama ) {
+                else if( isPanoramaMode() ) {
                     String save_base_preference = sharedPreferences.getString(PreferenceKeys.PanoramaSaveExpoPreferenceKey, "preference_panorama_save_no");
                     switch( save_base_preference ) {
                         case "preference_panorama_save_all":
@@ -3659,7 +3861,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                         image_capture_intent, image_capture_intent_uri,
                         using_camera2, using_camera_extensions,
                         image_format, image_quality,
-                        do_auto_stabilise, level_angle, photo_mode == PhotoMode.Panorama,
+                        do_auto_stabilise, level_angle, isPanoramaMode(),
                         is_front_facing,
                         mirror,
                         current_date,
@@ -3676,16 +3878,33 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                         custom_tag_artist, custom_tag_copyright,
                         sample_factor);
 
-                if( photo_mode == PhotoMode.Panorama ) {
+                if( isPanoramaMode() ) {
                     imageSaver.getImageBatchRequest().camera_view_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
                     imageSaver.getImageBatchRequest().camera_view_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
+                    if( getPhotoMode() == PhotoMode.SuperPanorama ) {
+                        Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
+                        imageSaver.getImageBatchRequest().super_panorama_cols = grid.first;
+                        imageSaver.getImageBatchRequest().super_panorama_rows = grid.second;
+                        imageSaver.getImageBatchRequest().super_panorama_resolution_scale = getSuperPanoramaResolutionScalePref();
+                    }
+                    else {
+                        imageSaver.getImageBatchRequest().super_panorama_cols = 0;
+                        imageSaver.getImageBatchRequest().super_panorama_rows = 0;
+                        imageSaver.getImageBatchRequest().super_panorama_resolution_scale = 1.0f;
+                    }
                 }
             }
 
             float [] gyro_rotation_matrix = null;
-            if( photo_mode == PhotoMode.Panorama ) {
+            if( isPanoramaMode() ) {
                 gyro_rotation_matrix = new float[9];
-                this.gyroSensor.getRotationMatrix(gyro_rotation_matrix);
+                if( has_capture_started_gyro_matrix ) {
+                    System.arraycopy(capture_started_gyro_matrix, 0, gyro_rotation_matrix, 0, 9);
+                    has_capture_started_gyro_matrix = false;
+                }
+                else {
+                    this.gyroSensor.getRotationMatrix(gyro_rotation_matrix);
+                }
             }
 
             imageSaver.addImageBatch(images.get(0), gyro_rotation_matrix);

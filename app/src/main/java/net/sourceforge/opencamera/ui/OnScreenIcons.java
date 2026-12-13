@@ -456,7 +456,7 @@ public class OnScreenIcons {
     }
 
     private boolean showCycleLockOrientationIcon() {
-        if( main_activity.getApplicationInterface().getPhotoMode() == MyApplicationInterface.PhotoMode.Panorama )
+        if( main_activity.getApplicationInterface().isPanoramaMode() )
             return false; // see MyApplicationInterface.getLockOrientationPref(): for now panorama only supports portrait
         SharedPreferences sharedPreferences = PreferenceManager.getDefaultSharedPreferences(main_activity);
         return sharedPreferences.getBoolean(PreferenceKeys.ShowCycleLockOrientationPreferenceKey, false);
@@ -466,7 +466,7 @@ public class OnScreenIcons {
         if( !main_activity.supportsPreShots() )
             return false;
         MyApplicationInterface.PhotoMode photo_mode = main_activity.getApplicationInterface().getPhotoMode();
-        if( main_activity.getPreview().isVideo() || photo_mode == MyApplicationInterface.PhotoMode.ExpoBracketing || photo_mode == MyApplicationInterface.PhotoMode.FocusBracketing || photo_mode == MyApplicationInterface.PhotoMode.Panorama ) {
+        if( main_activity.getPreview().isVideo() || photo_mode == MyApplicationInterface.PhotoMode.ExpoBracketing || photo_mode == MyApplicationInterface.PhotoMode.FocusBracketing || main_activity.getApplicationInterface().isPanoramaMode() ) {
             // see MyApplicationInterface.getPreShotsPref()
             return false;
         }

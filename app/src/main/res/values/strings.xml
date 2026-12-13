@@ -873,6 +873,13 @@
     <string name="preference_panorama_max_angle" tools:ignore="MissingTranslation">Panorama target angle</string>
     <string name="preference_panorama_max_angle_summary" tools:ignore="MissingTranslation">Select target angle for panorama photo capture</string>
 
+    <string name="photo_mode_super_panorama" tools:ignore="MissingTranslation">Super Pano</string>
+    <string name="photo_mode_super_panorama_full" tools:ignore="MissingTranslation">Super Panorama</string>
+    <string name="preference_super_panorama_grid" tools:ignore="MissingTranslation">Super Panorama grid</string>
+    <string name="preference_super_panorama_grid_summary" tools:ignore="MissingTranslation">Select grid dimensions (columns x rows) for Super Panorama photo capture\n%s</string>
+    <string name="preference_super_panorama_resolution" tools:ignore="MissingTranslation">Super Panorama resolution</string>
+    <string name="preference_super_panorama_resolution_summary" tools:ignore="MissingTranslation">Scale final Super Panorama output resolution using available native system RAM\n%s</string>
+
     <string name="webp_limit_title" tools:ignore="MissingTranslation">WebP Limit Exceeded</string>
     <string name="webp_limit_message" tools:ignore="MissingTranslation">The estimated panorama resolution exceeds 16,384 pixels, which is not supported by WebP format. Please change the image format to JPEG or PNG to continue.</string>
 

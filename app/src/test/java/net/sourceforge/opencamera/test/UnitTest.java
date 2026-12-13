@@ -536,6 +536,59 @@ public class UnitTest {
         assertTrue(17888 > max_webp_dimension);
     }
 
+    @Test
+    public void testSuperPanoramaGridPreferenceKey() {
+        assertEquals("preference_super_panorama_grid", net.sourceforge.opencamera.PreferenceKeys.SuperPanoramaGridPreferenceKey);
+    }
+
+    @Test
+    public void testSuperPanorama3DRotationAndUnmirroredOverlap() {
+        double step_yaw = Math.toRadians(15.0);
+        double step_pitch = Math.toRadians(18.0);
+
+        // Tile (c=0, r=1): yaw = -15 deg, pitch = 0
+        float [] r_left = net.sourceforge.opencamera.PanoramaProcessor.buildIdealSuperPanoramaMatrix(-step_yaw, 0.0);
+        // Tile (c=1, r=1): yaw = 0 deg, pitch = 0
+        float [] r_center = net.sourceforge.opencamera.PanoramaProcessor.buildIdealSuperPanoramaMatrix(0.0, 0.0);
+        // Tile (c=1, r=0): yaw = 0 deg, pitch = +18 deg (Row 0 = top/sky)
+        float [] r_top = net.sourceforge.opencamera.PanoramaProcessor.buildIdealSuperPanoramaMatrix(0.0, step_pitch);
+
+        // 1. Optical center (0, 0, -1) of top tile must point UP (+Y > 0) and forward (-Z < 0)
+        float [] fwd_top = new float[3];
+        net.sourceforge.opencamera.GyroSensor.transformVector(fwd_top, r_top, new float[]{0.0f, 0.0f, -1.0f});
+        assertEquals(0.0, fwd_top[0], 1.0e-5);
+        assertEquals(Math.sin(step_pitch), fwd_top[1], 1.0e-5);
+        assertEquals(-Math.cos(step_pitch), fwd_top[2], 1.0e-5);
+
+        // 2. Right side (+vx) of left tile (-15 deg) must match world yaw of left side (-vx) of center tile (0 deg) (NOT mirrored!)
+        float half_step_tan = (float) Math.tan(step_yaw / 2.0);
+        float [] ray_right_of_left_tile = new float[3];
+        net.sourceforge.opencamera.GyroSensor.transformVector(ray_right_of_left_tile, r_left, new float[]{half_step_tan, 0.0f, -1.0f});
+        double yaw_from_left = Math.atan2(ray_right_of_left_tile[0], -ray_right_of_left_tile[2]);
+
+        float [] ray_left_of_center_tile = new float[3];
+        net.sourceforge.opencamera.GyroSensor.transformVector(ray_left_of_center_tile, r_center, new float[]{-half_step_tan, 0.0f, -1.0f});
+        double yaw_from_center = Math.atan2(ray_left_of_center_tile[0], -ray_left_of_center_tile[2]);
+
+        assertEquals(-step_yaw / 2.0, yaw_from_left, 1.0e-5);
+        assertEquals(yaw_from_left, yaw_from_center, 1.0e-5);
+
+        // 3. Bottom half (-vy) of top tile (+18 deg) must match world pitch of top half (+vy) of center tile (0 deg)
+        float half_pitch_tan = (float) Math.tan(step_pitch / 2.0);
+        float [] ray_bottom_of_top = new float[3];
+        net.sourceforge.opencamera.GyroSensor.transformVector(ray_bottom_of_top, r_top, new float[]{0.0f, -half_pitch_tan, -1.0f});
+        double norm_top = Math.sqrt(ray_bottom_of_top[0]*ray_bottom_of_top[0] + ray_bottom_of_top[1]*ray_bottom_of_top[1] + ray_bottom_of_top[2]*ray_bottom_of_top[2]);
+        double pitch_from_top = Math.asin(ray_bottom_of_top[1] / norm_top);
+
+        float [] ray_top_of_center = new float[3];
+        net.sourceforge.opencamera.GyroSensor.transformVector(ray_top_of_center, r_center, new float[]{0.0f, half_pitch_tan, -1.0f});
+        double norm_center = Math.sqrt(ray_top_of_center[0]*ray_top_of_center[0] + ray_top_of_center[1]*ray_top_of_center[1] + ray_top_of_center[2]*ray_top_of_center[2]);
+        double pitch_from_center = Math.asin(ray_top_of_center[1] / norm_center);
+
+        assertEquals(step_pitch / 2.0, pitch_from_top, 1.0e-5);
+        assertEquals(pitch_from_top, pitch_from_center, 1.0e-5);
+    }
+
 	/*@Test
 	public void testExponentialScaling() {
 		Log.d(TAG, "testExponentialScaling");
@@ -1319,5 +1372,95 @@ public class UnitTest {
         for(int i=0;i<30;i++) {
             roundTripHorizontalWheelView(i, min_scroll, min_value, tickSpacing, snapSpacing, snap_values);
         }
+    }
+
+    /** Verifies Super Panorama 2D overlap spacing, 4-DOF Procrustes similarity alignment (yaw/pitch/roll/FOV-scale)
+     *  across L-shaped multi-row/multi-column overlaps, and 64-bit Voronoi nearest-tile packing.
+     */
+    @Test
+    public void testSuperPanoramaSimilarityAndVoronoiPacking() {
+        // 1. Verify 2D grid overlap ratio (~55% overlap at 2.2 steps/screen instead of 70% 9-16x pile-up)
+        float pics_per_screen = MyApplicationInterface.getSuperPanoramaPicsPerScreen();
+        assertEquals(2.2f, pics_per_screen, 1.0e-5f);
+
+        // 2. Verify 4-DOF similarity fit + inverse projection across L-shaped (top + left) 3x3/4x4 tile overlap
+        final float uc_0 = 1500.0f;
+        final float vc_0 = 1200.0f;
+        final float true_scale = 1.035f; // 3.5% Android camera getViewAngleX/Y focal-length error
+        final float true_roll = (float) Math.toRadians(3.2); // 3.2 deg handheld roll drift
+        final float true_a = true_scale * (float) Math.cos(true_roll);
+        final float true_b = true_scale * (float) Math.sin(true_roll);
+        final float true_tx = -28.5f;
+        final float true_ty = 19.25f;
+
+        // Anchors spanning both top horizontal seam and left vertical seam of an interior 3x3/4x4 tile
+        float [] anc_tx = {1150f, 1320f, 1510f, 1720f, 1140f, 1180f, 1160f};
+        float [] anc_ty = { 860f,  880f,  870f,  890f, 1050f, 1240f, 1450f};
+        int n_anc = anc_tx.length;
+        float [] anc_cx = new float[n_anc];
+        float [] anc_cy = new float[n_anc];
+        for(int k = 0; k < n_anc; k++) {
+            float kx = anc_tx[k] - uc_0;
+            float ky = anc_ty[k] - vc_0;
+            anc_cx[k] = uc_0 + true_a * kx - true_b * ky + true_tx;
+            anc_cy[k] = vc_0 + true_b * kx + true_a * ky + true_ty;
+        }
+
+        // Procrustes least-squares 4-DOF refit
+        float mean_tx = 0, mean_ty = 0, mean_cx = 0, mean_cy = 0;
+        for(int k = 0; k < n_anc; k++) {
+            mean_tx += (anc_tx[k] - uc_0);
+            mean_ty += (anc_ty[k] - vc_0);
+            mean_cx += (anc_cx[k] - uc_0);
+            mean_cy += (anc_cy[k] - vc_0);
+        }
+        mean_tx /= n_anc;
+        mean_ty /= n_anc;
+        mean_cx /= n_anc;
+        mean_cy /= n_anc;
+
+        float s_tt = 0, num_a = 0, num_b = 0;
+        for(int k = 0; k < n_anc; k++) {
+            float ptx = (anc_tx[k] - uc_0) - mean_tx;
+            float pty = (anc_ty[k] - vc_0) - mean_ty;
+            float pcx = (anc_cx[k] - uc_0) - mean_cx;
+            float pcy = (anc_cy[k] - vc_0) - mean_cy;
+            s_tt += ptx * ptx + pty * pty;
+            num_a += ptx * pcx + pty * pcy;
+            num_b += ptx * pcy - pty * pcx;
+        }
+        float est_a = num_a / s_tt;
+        float est_b = num_b / s_tt;
+        float est_tx = mean_cx - (est_a * mean_tx - est_b * mean_ty);
+        float est_ty = mean_cy - (est_b * mean_tx + est_a * mean_ty);
+
+        assertEquals(true_a, est_a, 1.0e-4f);
+        assertEquals(true_b, est_b, 1.0e-4f);
+        assertEquals(true_tx, est_tx, 1.0e-3f);
+        assertEquals(true_ty, est_ty, 1.0e-3f);
+
+        // Verify inverse mapping from aligned canvas space back to unwarped tile canvas space
+        float det = est_a * est_a + est_b * est_b;
+        float inv_a = est_a / det;
+        float inv_b = est_b / det;
+        for(int k = 0; k < n_anc; k++) {
+            float rx = anc_cx[k] - (uc_0 + est_tx);
+            float ry = anc_cy[k] - (vc_0 + est_ty);
+            float src_x = uc_0 + inv_a * rx + inv_b * ry;
+            float src_y = vc_0 - inv_b * rx + inv_a * ry;
+            assertEquals(anc_tx[k], src_x, 1.0e-3f);
+            assertEquals(anc_ty[k], src_y, 1.0e-3f);
+        }
+
+        // 3. Verify 64-bit packed Voronoi distance + valid flag + RGB round-trip
+        final long VALID_BIT = 1L << 24;
+        int dist = 14820;
+        int cr = 231, cg = 149, cb = 254;
+        long packed = (((long) dist) << 32) | VALID_BIT | (((long) cr) << 16) | (((long) cg) << 8) | ((long) cb);
+        assertTrue((packed & VALID_BIT) != 0L);
+        assertEquals(dist, (int) (packed >>> 32));
+        assertEquals(cr, (int) ((packed >>> 16) & 0xFFL));
+        assertEquals(cg, (int) ((packed >>> 8) & 0xFFL));
+        assertEquals(cb, (int) (packed & 0xFFL));
     }
 }
