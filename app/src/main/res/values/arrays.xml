@@ -976,6 +976,32 @@
         <item>preference_panorama_save_all</item>
         <item>preference_panorama_save_all_plus_debug</item>
     </string-array>
+    <string-array name="preference_panorama_max_angle_entries">
+        <item>60°</item>
+        <item>90°</item>
+        <item>120°</item>
+        <item>150°</item>
+        <item>180°</item>
+        <item>210°</item>
+        <item>240°</item>
+        <item>270°</item>
+        <item>300°</item>
+        <item>330°</item>
+        <item>360° (Full)</item>
+    </string-array>
+    <string-array name="preference_panorama_max_angle_values">
+        <item>60</item>
+        <item>90</item>
+        <item>120</item>
+        <item>150</item>
+        <item>180</item>
+        <item>210</item>
+        <item>240</item>
+        <item>270</item>
+        <item>300</item>
+        <item>330</item>
+        <item>360</item>
+    </string-array>
     <string-array name="preference_immersive_mode_entries">
         <item>@string/preference_immersive_mode_off</item>
         <item>@string/preference_immersive_mode_navigation</item>

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
 
     <string name="app_name">Open Camera</string> <!-- shouldn't be translated, unless deemed appropriate e.g. alternative alphabets -->
     <string name="action_settings">Settings</string>
@@ -869,6 +869,12 @@
 
     <string name="preference_panorama_save">Panorama original images</string>
     <string name="preference_panorama_save_summary">Whether to save original images in panorama mode. Note this will make saving panorama photos slower. Also allows the option to save an XML file which can be useful reporting problems with panorama.\n%s</string>
+
+    <string name="preference_panorama_max_angle" tools:ignore="MissingTranslation">Panorama target angle</string>
+    <string name="preference_panorama_max_angle_summary" tools:ignore="MissingTranslation">Select target angle for panorama photo capture</string>
+
+    <string name="webp_limit_title" tools:ignore="MissingTranslation">WebP Limit Exceeded</string>
+    <string name="webp_limit_message" tools:ignore="MissingTranslation">The estimated panorama resolution exceeds 16,384 pixels, which is not supported by WebP format. Please change the image format to JPEG or PNG to continue.</string>
 
     <string name="preference_panorama_save_no">Don\'t save original images</string>
     <string name="preference_panorama_save_all">Save original images</string>

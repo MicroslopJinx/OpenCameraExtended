@@ -7858,6 +7858,26 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
     }
 
+    /** Returns the horizontal angle of view in degrees taking current zoom ratio into account.
+     */
+    public float getEffectiveViewAngleX(boolean for_preview) {
+        float unzoomed_angle = getViewAngleX(for_preview);
+        float zoom_ratio = getZoomRatio();
+        if( zoom_ratio <= 1.0f )
+            return unzoomed_angle;
+        return (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+    }
+
+    /** Returns the vertical angle of view in degrees taking current zoom ratio into account.
+     */
+    public float getEffectiveViewAngleY(boolean for_preview) {
+        float unzoomed_angle = getViewAngleY(for_preview);
+        float zoom_ratio = getZoomRatio();
+        if( zoom_ratio <= 1.0f )
+            return unzoomed_angle;
+        return (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+    }
+
     public List<CameraController.Size> getSupportedPreviewSizes() {
         if( MyDebug.LOG )
             Log.d(TAG, "getSupportedPreviewSizes");

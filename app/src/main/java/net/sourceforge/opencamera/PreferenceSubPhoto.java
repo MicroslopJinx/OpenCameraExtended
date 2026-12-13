@@ -247,10 +247,16 @@ public class PreferenceSubPhoto extends PreferenceSubScreen {
             PreferenceGroup pg = (PreferenceGroup)this.findPreference("preferences_root");
 
             Preference pref = findPreference("preference_panorama_crop");
-            pg.removePreference(pref);
+            if( pref != null )
+                pg.removePreference(pref);
 
             pref = findPreference("preference_panorama_save");
-            pg.removePreference(pref);
+            if( pref != null )
+                pg.removePreference(pref);
+
+            pref = findPreference("preference_panorama_max_angle");
+            if( pref != null )
+                pg.removePreference(pref);
         }
 
         if( !using_android_l ) {

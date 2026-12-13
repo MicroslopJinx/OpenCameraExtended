@@ -23,8 +23,10 @@ import net.sourceforge.opencamera.preview.VideoProfile;
 import net.sourceforge.opencamera.ui.DrawPreview;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -531,7 +533,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     public static CameraController.Size choosePanoramaResolution(List<CameraController.Size> sizes) {
         // if we allow panorama with higher resolutions, review against memory requirements under MainActivity.supportsPanorama()
         // also may need to update the downscaling in the testing code
-        final int max_width_c = 2080;
+        final int max_width_c = 4160;
         boolean found = false;
         CameraController.Size best_size = null;
         // find largest width <= max_width_c with aspect ratio 4:3
@@ -1914,8 +1916,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     @Override
     public boolean allowZoom() {
-        if( getPhotoMode() == PhotoMode.Panorama ) {
-            // don't allow zooming in panorama mode, the algorithm isn't set up to support this!
+        if( getPhotoMode() == PhotoMode.Panorama && gyroSensor.isRecording() ) {
+            // don't allow changing zoom mid-recording in panorama mode to keep FOV consistent across the panorama series!
             return false;
         }
         else if( isCameraExtensionPref() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&  !main_activity.getPreview().supportsZoomForCameraExtension(getCameraExtensionPref()) ) {
@@ -2036,30 +2038,39 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     private void setNextPanoramaPoint(boolean repeat) {
         if( MyDebug.LOG )
             Log.d(TAG, "setNextPanoramaPoint");
-        float camera_angle_y = main_activity.getPreview().getViewAngleY(false);
+        float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
         if( !repeat )
             n_panorama_pics++;
         if( MyDebug.LOG )
             Log.d(TAG, "n_panorama_pics is now: " + n_panorama_pics);
-        if( n_panorama_pics == max_panorama_pics_c ) {
+
+        float target_angle_deg = getPanoramaMaxAnglePref();
+        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        int total_steps = Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
+
+        if( n_panorama_pics > total_steps ) {
             if( MyDebug.LOG )
-                Log.d(TAG, "reached max panorama limit");
+                Log.d(TAG, "reached target panorama angle limit: " + target_angle_deg + " after " + total_steps + " steps");
             finishPanorama();
             return;
         }
-        float angle = (float) Math.toRadians(camera_angle_y) * n_panorama_pics;
+
+        float step_angle_deg = target_angle_deg / total_steps;
+        float angle_deg = step_angle_deg * n_panorama_pics;
+        float angle_rad = (float) Math.toRadians(angle_deg);
+
         if( n_panorama_pics > 1 && !panorama_dir_left_to_right ) {
-            angle = - angle; // for right-to-left
+            angle_rad = - angle_rad; // for right-to-left
         }
-        float x = (float) Math.sin(angle / panorama_pics_per_screen);
-        float z = (float) -Math.cos(angle / panorama_pics_per_screen);
+        float x = (float) Math.sin(angle_rad);
+        float z = (float) -Math.cos(angle_rad);
         setNextPanoramaPoint(x, 0.0f, z);
 
         if( n_panorama_pics == 1 ) {
             // also set target for right-to-left
-            angle = - angle;
-            x = (float) Math.sin(angle / panorama_pics_per_screen);
-            z = (float) -Math.cos(angle / panorama_pics_per_screen);
+            angle_rad = - angle_rad;
+            x = (float) Math.sin(angle_rad);
+            z = (float) -Math.cos(angle_rad);
             gyroSensor.addTarget(x, 0.0f, z);
             drawPreview.addGyroDirectionMarker(x, 0.0f, z);
         }
@@ -2126,6 +2137,76 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
     static float getPanoramaPicsPerScreen() {
         return panorama_pics_per_screen;
+    }
+
+    public float getPanoramaMaxAnglePref() {
+        String pref_val = sharedPreferences.getString(PreferenceKeys.PanoramaMaxAnglePreferenceKey, "360");
+        try {
+            return Float.parseFloat(pref_val);
+        }
+        catch(NumberFormatException e) {
+            return 360.0f;
+        }
+    }
+
+    public int getMaxPanoramaPics() {
+        float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
+        float target_angle_deg = getPanoramaMaxAnglePref();
+        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        return Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
+    }
+
+    public boolean isPanoramaWebpOverLimit() {
+        if( getPhotoMode() != PhotoMode.Panorama )
+            return false;
+        String image_format = sharedPreferences.getString(PreferenceKeys.ImageFormatPreferenceKey, "preference_image_format_jpeg");
+        if( !image_format.equals("preference_image_format_webp") )
+            return false;
+
+        CameraController.Size size = choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false));
+        if( size == null )
+            return false;
+        int input_width = size.width;
+        float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
+        float target_angle_deg = getPanoramaMaxAnglePref();
+        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        int total_steps = Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
+        int slice_width = (int)(input_width / panorama_pics_per_screen);
+        int est_width = (total_steps - 1) * slice_width + input_width;
+
+        return est_width > 16384;
+    }
+
+    public void showPanoramaWebpOverLimitDialog(final Runnable onSuccess) {
+        if( MyDebug.LOG )
+            Log.d(TAG, "showPanoramaWebpOverLimitDialog");
+        AlertDialog.Builder alertDialog = new AlertDialog.Builder(main_activity);
+        alertDialog.setTitle(R.string.webp_limit_title);
+        alertDialog.setMessage(R.string.webp_limit_message);
+        final String[] options = new String[]{"JPEG", "PNG"};
+        final int[] selected_option = new int[]{0}; // default to JPEG
+        alertDialog.setSingleChoiceItems(options, 0, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                selected_option[0] = which;
+            }
+        });
+        alertDialog.setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                String new_format = (selected_option[0] == 1) ? "preference_image_format_png" : "preference_image_format_jpeg";
+                SharedPreferences.Editor editor = sharedPreferences.edit();
+                editor.putString(PreferenceKeys.ImageFormatPreferenceKey, new_format);
+                editor.apply();
+
+                if( onSuccess != null ) {
+                    onSuccess.run();
+                }
+            }
+        });
+        alertDialog.setNegativeButton(android.R.string.cancel, null);
+        AlertDialog alert = alertDialog.create();
+        main_activity.showAlert(alert);
     }
 
     @Override
@@ -3596,8 +3677,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                         sample_factor);
 
                 if( photo_mode == PhotoMode.Panorama ) {
-                    imageSaver.getImageBatchRequest().camera_view_angle_x = main_activity.getPreview().getViewAngleX(false);
-                    imageSaver.getImageBatchRequest().camera_view_angle_y = main_activity.getPreview().getViewAngleY(false);
+                    imageSaver.getImageBatchRequest().camera_view_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
+                    imageSaver.getImageBatchRequest().camera_view_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
                 }
             }
 

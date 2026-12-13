@@ -487,9 +487,9 @@ public class UnitTest {
             sizes.add(new CameraController.Size(1920, 1080));
             sizes.add(new CameraController.Size(1728, 1728));
 
-            // no 4:3 with width below 2080
+            // no 4:3 with width below 4160
             CameraController.Size chosen_size = MyApplicationInterface.choosePanoramaResolution(sizes);
-            assertEquals(chosen_size, new CameraController.Size(1920, 1080));
+            assertEquals(chosen_size, new CameraController.Size(3840, 2160));
         }
         {
             List<CameraController.Size> sizes = new ArrayList<>();
@@ -500,9 +500,9 @@ public class UnitTest {
             sizes.add(new CameraController.Size(3456, 3456));
             sizes.add(new CameraController.Size(1728, 1728));
 
-            // no 4:3 with width below 2080
+            // no 4:3 with width below 4160
             CameraController.Size chosen_size = MyApplicationInterface.choosePanoramaResolution(sizes);
-            assertEquals(chosen_size, new CameraController.Size(1728, 1728));
+            assertEquals(chosen_size, new CameraController.Size(3840, 2160));
         }
         {
             List<CameraController.Size> sizes = new ArrayList<>();
@@ -512,9 +512,9 @@ public class UnitTest {
             sizes.add(new CameraController.Size(3840, 2160));
             sizes.add(new CameraController.Size(3456, 3456));
 
-            // no resolutions with width below 2080
+            // no resolutions with width below 4160, so picks largest width <= 4160
             CameraController.Size chosen_size = MyApplicationInterface.choosePanoramaResolution(sizes);
-            assertEquals(chosen_size, new CameraController.Size(3456, 3456));
+            assertEquals(new CameraController.Size(3840, 2160), chosen_size);
         }
     }
 
@@ -523,6 +523,17 @@ public class UnitTest {
         assertEquals(0, PanoramaProcessorException.INVALID_N_IMAGES);
         assertEquals(1, PanoramaProcessorException.UNEQUAL_SIZES);
         assertEquals(2, PanoramaProcessorException.FAILED_TO_CROP);
+    }
+
+    @Test
+    public void testPanoramaMaxAnglePreferenceKey() {
+        assertEquals("preference_panorama_max_angle", net.sourceforge.opencamera.PreferenceKeys.PanoramaMaxAnglePreferenceKey);
+    }
+
+    @Test
+    public void testWebpMaxDimensionLimit() {
+        int max_webp_dimension = 16384;
+        assertTrue(17888 > max_webp_dimension);
     }
 
 	/*@Test

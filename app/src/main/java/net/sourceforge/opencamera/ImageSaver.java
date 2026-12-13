@@ -2316,7 +2316,7 @@ public class ImageSaver extends Thread {
         int height = bitmap.getHeight();
 
         // see code in MyApplicationInterface.setNextPanoramaPoint()
-        float camera_angle_y = main_activity.getPreview().getViewAngleY(false); // angle spanned by one image
+        float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false); // angle spanned by one image
         float angle_per_pic = camera_angle_y / MyApplicationInterface.getPanoramaPicsPerScreen(); // extra angle per extra pic
         float total_angle = camera_angle_y + angle_per_pic * (n_pics-1);
         float n_pics_for_360 = 360.0f/total_angle;

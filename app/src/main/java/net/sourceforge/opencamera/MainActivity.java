@@ -4913,6 +4913,19 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                 // we need to test here, otherwise the Preview won't take a new photo - but we'll think we've
                 // started the panorama!
             }
+            else if( applicationInterface.isPanoramaWebpOverLimit() ) {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "panorama webp over 16384px limit");
+                final boolean photo_snapshot_f = photo_snapshot;
+                applicationInterface.showPanoramaWebpOverLimitDialog(new Runnable() {
+                    @Override
+                    public void run() {
+                        applicationInterface.startPanorama();
+                        takePicturePressed(photo_snapshot_f, false);
+                    }
+                });
+                return;
+            }
             else {
                 if( MyDebug.LOG )
                     Log.d(TAG, "start panorama");
