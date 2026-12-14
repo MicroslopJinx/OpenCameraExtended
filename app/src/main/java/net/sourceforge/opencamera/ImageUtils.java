@@ -10,6 +10,7 @@ import android.util.Log;
 import androidx.exifinterface.media.ExifInterface;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -49,6 +50,25 @@ public class ImageUtils {
         Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg_image, 0, jpeg_image.length, options);
         if( bitmap == null ) {
             Log.e(TAG, "failed to decode bitmap");
+        }
+        return bitmap;
+    }
+
+    /** Loads a single jpeg directly from a File without allocating a temporary Java heap byte[].
+     */
+    static Bitmap loadBitmap(File jpeg_file, boolean mutable, int inSampleSize) {
+        if( jpeg_file == null )
+            return null;
+        if( MyDebug.LOG ) {
+            Log.d(TAG, "loadBitmap from file: " + jpeg_file.getName());
+            Log.d(TAG, "mutable?: " + mutable);
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inMutable = mutable;
+        setBitmapOptionsSampleSize(options, inSampleSize);
+        Bitmap bitmap = BitmapFactory.decodeFile(jpeg_file.getAbsolutePath(), options);
+        if( bitmap == null ) {
+            Log.e(TAG, "failed to decode bitmap from file");
         }
         return bitmap;
     }
@@ -157,13 +177,42 @@ public class ImageUtils {
         return bitmap;
     }
 
-    /** Rotates the supplied bitmap according to the orientation tag stored in the exif data. If no
-     *  rotation is required, the input bitmap is returned. If rotation is required, the input
-     *  bitmap is recycled.
-     * @param exif The Exif information to use.
+    /** Reads the EXIF orientation tag from compressed JPEG bytes (returns ExifInterface.ORIENTATION_UNDEFINED on error).
      */
-    private static Bitmap rotateForExif(Bitmap bitmap, ExifInterface exif) {
-        int exif_orientation_s = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED);
+    static int getExifOrientation(byte [] data) {
+        if( data == null )
+            return ExifInterface.ORIENTATION_UNDEFINED;
+        InputStream inputStream = null;
+        try {
+            inputStream = new ByteArrayInputStream(data);
+            ExifInterface exif = new ExifInterface(inputStream);
+            return exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED);
+        }
+        catch(IOException e) {
+            MyDebug.logStackTrace(TAG, "exif orientation ioexception", e);
+        }
+        catch(NoClassDefFoundError e) {
+            MyDebug.logStackTrace(TAG, "exif orientation NoClassDefFoundError", e);
+        }
+        finally {
+            if( inputStream != null ) {
+                try {
+                    inputStream.close();
+                }
+                catch(IOException e) {
+                    MyDebug.logStackTrace(TAG, "failed to close inputStream", e);
+                }
+            }
+        }
+        return ExifInterface.ORIENTATION_UNDEFINED;
+    }
+
+    /** Rotates the supplied bitmap according to a pre-parsed ExifInterface orientation constant.
+     *  If rotation is required, the input bitmap is recycled.
+     */
+    static Bitmap rotateForOrientation(Bitmap bitmap, int exif_orientation_s) {
+        if( bitmap == null )
+            return null;
         if( MyDebug.LOG )
             Log.d(TAG, "    exif orientation string: " + exif_orientation_s);
         boolean needs_tf = false;
@@ -208,6 +257,16 @@ public class ImageUtils {
             }
         }
         return bitmap;
+    }
+
+    /** Rotates the supplied bitmap according to the orientation tag stored in the exif data. If no
+     *  rotation is required, the input bitmap is returned. If rotation is required, the input
+     *  bitmap is recycled.
+     * @param exif The Exif information to use.
+     */
+    private static Bitmap rotateForExif(Bitmap bitmap, ExifInterface exif) {
+        int exif_orientation_s = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED);
+        return rotateForOrientation(bitmap, exif_orientation_s);
     }
 
     /** Rotates the supplied bitmap according to the orientation tag stored in the exif data. If no

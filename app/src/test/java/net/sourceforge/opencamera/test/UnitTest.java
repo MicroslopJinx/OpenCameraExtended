@@ -1452,15 +1452,64 @@ public class UnitTest {
             assertEquals(anc_ty[k], src_y, 1.0e-3f);
         }
 
-        // 3. Verify 64-bit packed Voronoi distance + valid flag + RGB round-trip
-        final long VALID_BIT = 1L << 24;
-        int dist = 14820;
-        int cr = 231, cg = 149, cb = 254;
-        long packed = (((long) dist) << 32) | VALID_BIT | (((long) cr) << 16) | (((long) cg) << 8) | ((long) cb);
-        assertTrue((packed & VALID_BIT) != 0L);
-        assertEquals(dist, (int) (packed >>> 32));
-        assertEquals(cr, (int) ((packed >>> 16) & 0xFFL));
-        assertEquals(cg, (int) ((packed >>> 8) & 0xFFL));
-        assertEquals(cb, (int) (packed & 0xFFL));
+        // 3. Verify 32-bit (4 bytes/pixel ARGB_8888) packed Voronoi distance + RGB round-trip
+        float max_radius = 12000.0f;
+        float dist_to_q = 254.0f / max_radius;
+        float q_to_dist = max_radius / 254.0f;
+
+        // Empty pixel must have alpha == 0
+        int empty_pk = net.sourceforge.opencamera.PanoramaProcessor.packSuperPanoramaPixel(0, 0, 0, 0);
+        assertEquals(0, empty_pk & 0xFF000000);
+
+        // Pure black valid pixel (0,0,0) at dist=0 must still be valid (dist_q >= 1 -> alpha != 0)
+        int q_zero = net.sourceforge.opencamera.PanoramaProcessor.encodeVoronoiDistQ(0.0f, dist_to_q, 0, 0);
+        assertEquals(1, q_zero);
+        int black_valid = net.sourceforge.opencamera.PanoramaProcessor.packSuperPanoramaPixel(q_zero, 0, 0, 0);
+        assertTrue((black_valid & 0xFF000000) != 0);
+        assertEquals(0, (black_valid >>> 16) & 0xFF);
+        assertEquals(0, (black_valid >>> 8) & 0xFF);
+        assertEquals(0, black_valid & 0xFF);
+
+        // Verify exact RGB preservation and accurate Bayer-dithered distance reconstruction
+        float true_dist = 5432.1f;
+        float sum_recon = 0.0f;
+        for(int py = 0; py < 2; py++) {
+            for(int px = 0; px < 2; px++) {
+                int q = net.sourceforge.opencamera.PanoramaProcessor.encodeVoronoiDistQ(true_dist, dist_to_q, px, py);
+                assertTrue(q >= 1 && q <= 255);
+                int packed = net.sourceforge.opencamera.PanoramaProcessor.packSuperPanoramaPixel(q, 231, 149, 254);
+                assertTrue((packed & 0xFF000000) != 0);
+                assertEquals(q, packed >>> 24);
+                assertEquals(231, (packed >>> 16) & 0xFF);
+                assertEquals(149, (packed >>> 8) & 0xFF);
+                assertEquals(254, packed & 0xFF);
+                sum_recon += (q - 1) * q_to_dist;
+            }
+        }
+        assertEquals(true_dist, sum_recon / 4.0f, q_to_dist);
+
+        // Verify upper clamp at 255
+        assertEquals(255, net.sourceforge.opencamera.PanoramaProcessor.encodeVoronoiDistQ(max_radius * 2.0f, dist_to_q, 1, 1));
+    }
+
+    @Test
+    public void testSuperPanoramaMemoryBudget() {
+        final long GB = 1024L * 1024L * 1024L;
+        final long MB = 1024L * 1024L;
+
+        // Galaxy S24+ (12 GB total, 5.5 GB avail) with 12MP tile reserve (72 MB) -> unlocks up to 400 MP safely
+        long s24_high = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 5500L * MB, false, 72L * MB);
+        assertTrue(s24_high >= 350_000_000L);
+        assertTrue(s24_high <= 400_000_000L);
+        // Must remain strictly below Integer.MAX_VALUE / 4 (~536 MP) so ARGB_8888 Bitmap.getByteCount() never overflows int32
+        assertTrue(s24_high <= (Integer.MAX_VALUE / 4L));
+
+        // Galaxy S24+ under moderate background load (4.0 GB avail) with 50MP tile reserve (300 MB) -> still >= 220 MP
+        long s24_50mp = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 4000L * MB, false, 300L * MB);
+        assertTrue(s24_50mp >= 220_000_000L);
+        assertTrue(s24_50mp <= 400_000_000L);
+
+        // Low memory flag enforces safe 36 MP floor (144 MB native)
+        assertEquals(36_000_000L, net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 500L * MB, true, 72L * MB));
     }
 }

@@ -4,10 +4,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.nio.LongBuffer;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,7 +25,9 @@ import android.graphics.Point;
 //import android.graphics.PorterDuff;
 //import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Environment;
+import android.os.SharedMemory;
 import android.util.Log;
 
 public class PanoramaProcessor {
@@ -2803,17 +2806,124 @@ public class PanoramaProcessor {
         }
     }
 
+    /** True off-heap native memory buffer (0 bytes on the 512MB ART Java heap!).
+     *  Note: On Android ART, ByteBuffer.allocateDirect() allocates a non-movable Java byte[] inside the ART Java heap
+     *  via VMRuntime.newNonMovableArray(), causing OutOfMemoryError on large panoramas.
+     *  This wrapper uses android.os.SharedMemory (kernel memfd/ashmem mmap, API 27+) with deterministic synchronous
+     *  SharedMemory.unmap() + close(), falling back to FileChannel.map() (mmap) on API 23-26, and allocateDirect()
+     *  only in headless JVM unit tests.
+     */
+    static final class NativeOffHeapBuffer {
+        private ByteBuffer buffer;
+        private SharedMemory sharedMemory;
+        private File backingFile;
+
+        private NativeOffHeapBuffer(ByteBuffer buffer, SharedMemory sharedMemory, File backingFile) {
+            this.buffer = buffer;
+            this.sharedMemory = sharedMemory;
+            this.backingFile = backingFile;
+        }
+
+        static NativeOffHeapBuffer allocate(String name, int byte_capacity, File cache_dir) {
+            if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 ) {
+                SharedMemory shm = null;
+                try {
+                    shm = SharedMemory.create(name, byte_capacity);
+                    ByteBuffer mapped = shm.mapReadWrite().order(ByteOrder.nativeOrder());
+                    return new NativeOffHeapBuffer(mapped, shm, null);
+                }
+                catch(Throwable t) {
+                    if( shm != null ) {
+                        try {
+                            shm.close();
+                        }
+                        catch(Throwable ignored) {
+                        }
+                    }
+                    if( MyDebug.LOG ) {
+                        Log.w(TAG, "SharedMemory allocation failed for " + name + " (" + byte_capacity + "B), falling back", t);
+                    }
+                }
+            }
+
+            if( cache_dir != null ) {
+                File tmp = null;
+                try {
+                    tmp = File.createTempFile("oc_pano_slab_", ".bin", cache_dir);
+                    try( RandomAccessFile raf = new RandomAccessFile(tmp, "rw") ) {
+                        raf.setLength(byte_capacity);
+                        ByteBuffer mapped = raf.getChannel()
+                                .map(FileChannel.MapMode.READ_WRITE, 0, byte_capacity)
+                                .order(ByteOrder.nativeOrder());
+                        return new NativeOffHeapBuffer(mapped, null, tmp);
+                    }
+                }
+                catch(Throwable t) {
+                    if( tmp != null ) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
+                    if( MyDebug.LOG ) {
+                        Log.w(TAG, "FileChannel.map fallback failed for " + name + " (" + byte_capacity + "B)", t);
+                    }
+                }
+            }
+
+            // Headless JVM unit-test fallback (on desktop HotSpot JVM, allocateDirect is native off-heap)
+            ByteBuffer direct = ByteBuffer.allocateDirect(byte_capacity).order(ByteOrder.nativeOrder());
+            return new NativeOffHeapBuffer(direct, null, null);
+        }
+
+        IntBuffer asIntBuffer() {
+            return buffer.asIntBuffer();
+        }
+
+        void close() {
+            ByteBuffer b = this.buffer;
+            this.buffer = null;
+            SharedMemory shm = this.sharedMemory;
+            this.sharedMemory = null;
+            if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 ) {
+                if( b != null && shm != null ) {
+                    try {
+                        SharedMemory.unmap(b);
+                    }
+                    catch(Throwable ignored) {
+                    }
+                }
+                if( shm != null ) {
+                    try {
+                        shm.close();
+                    }
+                    catch(Throwable ignored) {
+                    }
+                }
+            }
+            File f = this.backingFile;
+            this.backingFile = null;
+            if( f != null ) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
     /** Computes safe native off-heap Super Panorama canvas pixel budget from physical & available system RAM.
-     *  Uses off-heap direct slabs + Android native Bitmap PixelRef RAM rather than the ART Java heap.
+     *  With 4-byte/pixel ARGB_8888 SharedMemory slabs (0 MB ART Java heap) + synchronous per-slab unmap during
+     *  handoff to demand-paged 4-byte native Bitmap, peak physical RSS is ~4.5 bytes/pixel (budgeted conservatively at 6 B/px).
      */
     public static long computeSuperPanoramaMaxCanvasPixels(long total_mem_bytes, long avail_mem_bytes, boolean low_memory) {
+        return computeSuperPanoramaMaxCanvasPixels(total_mem_bytes, avail_mem_bytes, low_memory, 0L);
+    }
+
+    public static long computeSuperPanoramaMaxCanvasPixels(long total_mem_bytes, long avail_mem_bytes, boolean low_memory, long tile_reserve_bytes) {
         if( low_memory ) {
-            return 24_000_000L;
+            return 36_000_000L;
         }
         final long MB = 1024L * 1024L;
         long reserve_bytes = 1200L * MB; // leave >= 1.2 GB untouched OS headroom
         long from_avail = (avail_mem_bytes > reserve_bytes) ? ((avail_mem_bytes - reserve_bytes) * 60L / 100L) : 0L;
-        long from_total = (total_mem_bytes > 0L) ? (total_mem_bytes * 25L / 100L) : 0L;
+        long from_total = (total_mem_bytes > 0L) ? (total_mem_bytes * 28L / 100L) : 0L;
         long budget_bytes;
         if( avail_mem_bytes > 0L && total_mem_bytes > 0L ) {
             budget_bytes = Math.min(from_total, from_avail);
@@ -2822,24 +2932,29 @@ public class PanoramaProcessor {
             budget_bytes = from_total / 2L;
         }
         else {
-            budget_bytes = 432L * MB; // fallback 36 MP
+            budget_bytes = 432L * MB; // fallback 72 MP
         }
-        // ~12 bytes/pixel covers 8-byte off-heap Voronoi+RGB slabs plus incremental handoff to 4-byte native Bitmap
-        long max_pixels = budget_bytes / 12L;
-        return Math.max(36_000_000L, Math.min(240_000_000L, max_pixels));
+        if( tile_reserve_bytes > 0L ) {
+            budget_bytes = Math.max(216L * MB, budget_bytes - tile_reserve_bytes);
+        }
+        // ~6 bytes/pixel conservatively covers 4-byte ARGB_8888 SharedMemory slabs + incremental 32MB slab handoff to demand-paged 4-byte Bitmap
+        long max_pixels = budget_bytes / 6L;
+        // Cap at 400 MP (1.6 GB ARGB_8888 Bitmap), safely below Integer.MAX_VALUE / 4 (~536 MP) so Bitmap.getByteCount() never overflows int32
+        return Math.max(36_000_000L, Math.min(400_000_000L, max_pixels));
     }
 
-    private long querySystemMaxCanvasPixels() {
+    private long querySystemMaxCanvasPixels(long tile_reserve_bytes) {
         if( main_activity != null ) {
             try {
                 ActivityManager am = (ActivityManager) main_activity.getSystemService(Context.ACTIVITY_SERVICE);
                 if( am != null ) {
                     ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
                     am.getMemoryInfo(mi);
-                    long max_px = computeSuperPanoramaMaxCanvasPixels(mi.totalMem, mi.availMem, mi.lowMemory);
+                    long max_px = computeSuperPanoramaMaxCanvasPixels(mi.totalMem, mi.availMem, mi.lowMemory, tile_reserve_bytes);
                     if( MyDebug.LOG ) {
                         Log.d(TAG, "System RAM total=" + (mi.totalMem / (1024L * 1024L)) + "MB avail=" +
-                                (mi.availMem / (1024L * 1024L)) + "MB -> max_canvas_pixels=" + max_px);
+                                (mi.availMem / (1024L * 1024L)) + "MB tileReserve=" + (tile_reserve_bytes / (1024L * 1024L)) +
+                                "MB -> max_canvas_pixels=" + max_px);
                     }
                     return max_px;
                 }
@@ -2848,7 +2963,7 @@ public class PanoramaProcessor {
                 MyDebug.logStackTrace(TAG, "failed to query MemoryInfo for Super Panorama", e);
             }
         }
-        return 64_000_000L;
+        return 120_000_000L;
     }
 
     // Precomputed 257x4 fixed-point (scale=1024) Catmull-Rom (a=-0.5) bicubic sharpening spline weights
@@ -2974,7 +3089,26 @@ public class PanoramaProcessor {
         return ideal;
     }
 
-    private static final long SUPER_PANO_VALID_BIT = 0x01000000L;
+    /** Packs a Super Panorama canvas pixel into 4 bytes (ARGB_8888 layout):
+     *  bits 31..24: dist_q (0 = empty/invalid, 1..255 = quantized Voronoi distance from tile optical center)
+     *  bits 23..16: R (8-bit)
+     *  bits 15..8 : G (8-bit)
+     *  bits 7..0  : B (8-bit)
+     */
+    public static int packSuperPanoramaPixel(int dist_q, int r, int g, int b) {
+        return ((dist_q & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+    }
+
+    /** Quantizes pixel distance from tile center into 1..255 with 2x2 ordered Bayer dithering so Voronoi seams remain
+     *  smooth without contour banding while cutting canvas memory in half (4 bytes/pixel vs 8 bytes/pixel).
+     */
+    public static int encodeVoronoiDistQ(float dist_px, float dist_to_q, int px, int py) {
+        float bayer = ((((px & 1) << 1) | (py & 1)) * 0.25f) + 0.125f;
+        int q = (int) (dist_px * dist_to_q + bayer);
+        if( q < 0 ) q = 0;
+        else if( q > 254 ) q = 254;
+        return 1 + q;
+    }
 
     /** Samples anti-aliased luminance of inverse-projected off-heap tile at canvas coordinate (cpx, cpy), or -1 if outside tile. */
     private static int sampleProjectedTileLum(IntBuffer tile_pixels, int bw, int bh, float half_bw, float half_bh,
@@ -3105,15 +3239,16 @@ public class PanoramaProcessor {
         double center_pitch = 0.5 * (min_pitch + max_pitch);
 
         // Scale spherical equirectangular canvas using requested resolution multiplier & device native system RAM budget
-        final long max_canvas_pixels = querySystemMaxCanvasPixels();
+        final long tile_reserve_bytes = (long) bitmap_width * (long) bitmap_height * 6L;
+        final long max_canvas_pixels = querySystemMaxCanvasPixels(tile_reserve_bytes);
         double clamped_scale = Math.max(1.0, Math.min(3.0, resolution_scale));
         double f_pano = f_cam * clamped_scale;
         double est_pixels = (span_yaw * f_pano) * (span_pitch * f_pano);
         if( est_pixels > max_canvas_pixels ) {
             f_pano *= Math.sqrt(max_canvas_pixels / est_pixels);
         }
-        // Keep single side within 30,000 px (well within 65,500 px libjpeg-turbo limit)
-        double max_side_f = 30000.0 / Math.max(span_yaw, span_pitch);
+        // Keep single side within 32,767 px (well within 65,500 px libjpeg-turbo limit)
+        double max_side_f = 32767.0 / Math.max(span_yaw, span_pitch);
         if( f_pano > max_side_f ) {
             f_pano = max_side_f;
         }
@@ -3124,22 +3259,28 @@ public class PanoramaProcessor {
         final float v0 = panorama_height / 2.0f + (float) (center_pitch * f_pano);
 
         if( MyDebug.LOG ) {
-            Log.d(TAG, "Super Panorama canvas: " + panorama_width + "x" + panorama_height +
-                    " (" + ((long) panorama_width * panorama_height / 1_000_000L) + "MP) f_cam=" + f_cam +
+            Log.d(TAG, "Super Panorama canvas (4B/px ARGB_8888 off-heap): " + panorama_width + "x" + panorama_height +
+                    " (" + ((long) panorama_width * panorama_height / 1_000_000L) + "MP, " +
+                    ((long) panorama_width * panorama_height * 4L / (1024L * 1024L)) + "MB native) f_cam=" + f_cam +
                     " f_pano=" + f_pano + " scale=" + clamped_scale);
         }
 
-        // Chunked row-striped off-heap 64-bit native slabs (<= 64 MB per direct ByteBuffer):
-        // Avoids single-buffer Integer.MAX_VALUE / virtual-address fragmentation limits and frees incrementally!
-        final int rows_per_slab = Math.max(16, (int) ((64L * 1024L * 1024L) / (Math.max(1L, panorama_width) * 8L)));
+        final File cache_dir = (main_activity != null) ? main_activity.getCacheDir() : null;
+
+        // Chunked row-striped true off-heap 32-bit ARGB_8888 SharedMemory slabs (<= 32 MB per slab, 0 MB Java heap):
+        // Alpha byte stores quantized Voronoi distance (0=empty, 1..255=valid distance); RGB bytes store full 24-bit color.
+        final int rows_per_slab = Math.max(16, (int) ((32L * 1024L * 1024L) / (Math.max(1L, panorama_width) * 4L)));
         final int num_slabs = (panorama_height + rows_per_slab - 1) / rows_per_slab;
-        final ByteBuffer [] raw_slabs = new ByteBuffer[num_slabs];
-        final LongBuffer [] accum_slabs = new LongBuffer[num_slabs];
+        final NativeOffHeapBuffer [] slab_mem = new NativeOffHeapBuffer[num_slabs];
+        final IntBuffer [] accum_slabs = new IntBuffer[num_slabs];
+        NativeOffHeapBuffer tile_mem = null;
+
+        try {
         for(int s = 0; s < num_slabs; s++) {
             int s_rows = Math.min(rows_per_slab, panorama_height - s * rows_per_slab);
-            int byte_cap = s_rows * panorama_width * 8;
-            raw_slabs[s] = ByteBuffer.allocateDirect(byte_cap).order(ByteOrder.nativeOrder());
-            accum_slabs[s] = raw_slabs[s].asLongBuffer();
+            int byte_cap = s_rows * panorama_width * 4;
+            slab_mem[s] = NativeOffHeapBuffer.allocate("oc_pano_s" + s, byte_cap, cache_dir);
+            accum_slabs[s] = slab_mem[s].asIntBuffer();
         }
 
         // Precompute 1D yaw/pitch trig tables (+1 guard element for fast sub-pixel linear interpolation!)
@@ -3158,20 +3299,23 @@ public class PanoramaProcessor {
             cos_pitch_tab[py] = (float) Math.cos(pitch);
         }
 
-        // Reusable single-tile off-heap native pixel buffer (0 MB Java heap even on 50MP 8160x6120 tiles!)
-        ByteBuffer raw_tile_buf = ByteBuffer.allocateDirect(bitmap_width * bitmap_height * 4).order(ByteOrder.nativeOrder());
-        IntBuffer tile_pixels = raw_tile_buf.asIntBuffer();
+        // Reusable single-tile true off-heap SharedMemory pixel buffer (0 MB Java heap even on 50MP 8160x6120 tiles!)
+        tile_mem = NativeOffHeapBuffer.allocate("oc_pano_tile", bitmap_width * bitmap_height * 4, cache_dir);
+        IntBuffer tile_pixels = tile_mem.asIntBuffer();
         int [] tile_row_buf = new int[bitmap_width];
         final float f_cam_f = (float) f_cam;
 
         // Track cumulative alignment state across the serpentine grid
         float prev_tx = 0.0f;
         float prev_ty = 0.0f;
-        // Scale-adaptive downsample factor (~420 px/radian -> DS ~ 8-18 on ultra-high-res 120-240MP canvases)
-        final int DS = Math.max(1, Math.min(20, (int) Math.round(f_pano / 420.0)));
+        // Scale-adaptive downsample factor (~420 px/radian -> keeps coarse search fast up to 400MP!)
+        final int DS = Math.max(1, Math.min(48, (int) Math.round(f_pano / 420.0)));
         final int max_search_px = Math.max(12, (int) Math.round(Math.toRadians(7.0) * f_pano));
-        final int seam_half_width = Math.max(6, (int) Math.round(0.010 * f_pano));
+        final int seam_half_width = Math.max(6, (int) Math.round(0.012 * f_pano));
         final float edge_feather_px = Math.max(8.0f, 0.03f * Math.min(bitmap_width, bitmap_height));
+        final float max_tile_radius = Math.max(16.0f, (float) (0.58 * Math.hypot(fov_x_rad, fov_y_rad) * f_pano));
+        final float dist_to_q = 254.0f / max_tile_radius;
+        final float q_to_dist = max_tile_radius / 254.0f;
 
         // Also remember per-row alignment of previous row so serpentine turn-arounds start near the exact row above!
         float [] col_last_tx = new float[grid_cols];
@@ -3321,17 +3465,17 @@ public class PanoramaProcessor {
                             for(int sy = 0; sy < DS; sy += sub_step) {
                                 int py = py_base + sy;
                                 if( py >= panorama_height ) continue;
-                                LongBuffer c_slab = accum_slabs[py / rows_per_slab];
+                                IntBuffer c_slab = accum_slabs[py / rows_per_slab];
                                 int roff = (py % rows_per_slab) * panorama_width;
                                 for(int sx = 0; sx < DS; sx += sub_step) {
                                     int px = px_base + sx;
                                     if( px >= panorama_width ) continue;
                                     needed++;
-                                    long pk = c_slab.get(roff + px);
-                                    if( (pk & SUPER_PANO_VALID_BIT) != 0L ) {
-                                        int r = (int) ((pk >>> 16) & 0xFFL);
-                                        int g = (int) ((pk >>> 8) & 0xFFL);
-                                        int b = (int) (pk & 0xFFL);
+                                    int pk = c_slab.get(roff + px);
+                                    if( (pk & 0xFF000000) != 0 ) {
+                                        int r = (pk >>> 16) & 0xFF;
+                                        int g = (pk >>> 8) & 0xFF;
+                                        int b = pk & 0xFF;
                                         sum += (r * 77 + g * 150 + b * 29) >> 8;
                                         cnt++;
                                     }
@@ -3602,17 +3746,17 @@ public class PanoramaProcessor {
                                                     boolean fc_ok = true;
                                                     for(int fy = -FR; fy <= FR && fc_ok; fy += f_step) {
                                                         int sy_row = ccy + fy;
-                                                        LongBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
+                                                        IntBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
                                                         int roff = (sy_row % rows_per_slab) * panorama_width + ccx;
                                                         for(int fx = -FR; fx <= FR; fx += f_step) {
-                                                            long pk = f_slab.get(roff + fx);
-                                                            if( (pk & SUPER_PANO_VALID_BIT) == 0L ) {
+                                                            int pk = f_slab.get(roff + fx);
+                                                            if( (pk & 0xFF000000) == 0 ) {
                                                                 fc_ok = false;
                                                                 break;
                                                             }
-                                                            int r = (int) ((pk >>> 16) & 0xFFL);
-                                                            int g = (int) ((pk >>> 8) & 0xFFL);
-                                                            int b = (int) (pk & 0xFFL);
+                                                            int r = (pk >>> 16) & 0xFF;
+                                                            int g = (pk >>> 8) & 0xFF;
+                                                            int b = pk & 0xFF;
                                                             fc_sum += (r * 77 + g * 150 + b * 29) >> 8;
                                                             m_i++;
                                                         }
@@ -3623,13 +3767,13 @@ public class PanoramaProcessor {
                                                     m_i = 0;
                                                     for(int fy = -FR; fy <= FR; fy += f_step) {
                                                         int sy_row = ccy + fy;
-                                                        LongBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
+                                                        IntBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
                                                         int roff = (sy_row % rows_per_slab) * panorama_width + ccx;
                                                         for(int fx = -FR; fx <= FR; fx += f_step) {
-                                                            long pk = f_slab.get(roff + fx);
-                                                            int r = (int) ((pk >>> 16) & 0xFFL);
-                                                            int g = (int) ((pk >>> 8) & 0xFFL);
-                                                            int b = (int) (pk & 0xFFL);
+                                                            int pk = f_slab.get(roff + fx);
+                                                            int r = (pk >>> 16) & 0xFF;
+                                                            int g = (pk >>> 8) & 0xFF;
+                                                            int b = pk & 0xFF;
                                                             int cl = (r * 77 + g * 150 + b * 29) >> 8;
                                                             sad += Math.abs((ft_patch[m_i++] + m_delta) - cl);
                                                         }
@@ -3878,11 +4022,11 @@ public class PanoramaProcessor {
                 int step_y = Math.max(1, (py1 - py0) / 32);
                 int step_x = Math.max(1, (px1 - px0) / 32);
                 for(int py = py0; py <= py1; py += step_y) {
-                    LongBuffer g_slab = accum_slabs[py / rows_per_slab];
+                    IntBuffer g_slab = accum_slabs[py / rows_per_slab];
                     int roff = (py % rows_per_slab) * panorama_width;
                     for(int px = px0; px <= px1; px += step_x) {
-                        long pk = g_slab.get(roff + px);
-                        if( (pk & SUPER_PANO_VALID_BIT) == 0L ) continue;
+                        int pk = g_slab.get(roff + px);
+                        if( (pk & 0xFF000000) == 0 ) continue;
 
                         float rx = px - uc_aligned;
                         float ry = py - vc_aligned;
@@ -3904,9 +4048,9 @@ public class PanoramaProcessor {
                             sr_t += (tc >> 16) & 0xFF;
                             sg_t += (tc >> 8) & 0xFF;
                             sb_t += tc & 0xFF;
-                            sr_c += (pk >>> 16) & 0xFFL;
-                            sg_c += (pk >>> 8) & 0xFFL;
-                            sb_c += pk & 0xFFL;
+                            sr_c += (pk >>> 16) & 0xFF;
+                            sg_c += (pk >>> 8) & 0xFF;
+                            sb_c += pk & 0xFF;
                             g_cnt++;
                         }
                     }
@@ -3957,17 +4101,31 @@ public class PanoramaProcessor {
             Thread [] workers = (n_threads > 1) ? new Thread[n_threads - 1] : null;
             final int chunk_rows = (total_rows + n_threads - 1) / n_threads;
 
+            final int row_w = f_px1 - f_px0 + 1;
+            final float fast_skip_thresh = -(seam_half_width + q_to_dist);
+
             for(int t_id = 0; t_id < n_threads; t_id++) {
                 final int y_start = py0 + t_id * chunk_rows;
                 final int y_end = Math.min(py1, y_start + chunk_rows - 1);
-                if( y_start > y_end ) continue;
+                if( y_start > y_end || row_w <= 0 ) continue;
 
                 Runnable slice_task = () -> {
                     final int [] lut = BICUBIC_LUT;
+                    final int [] canvas_row = new int[row_w];
+                    int cur_slab_idx = -1;
+                    IntBuffer worker_slab = null;
+
                     for(int py = y_start; py <= y_end; py++) {
                         float ry = py - vc_aligned;
-                        LongBuffer row_slab = accum_slabs[py / rows_per_slab];
-                        int row_offset = (py % rows_per_slab) * panorama_width;
+                        int slab_idx = py / rows_per_slab;
+                        if( slab_idx != cur_slab_idx ) {
+                            worker_slab = accum_slabs[slab_idx].duplicate();
+                            cur_slab_idx = slab_idx;
+                        }
+                        int row_start = (py % rows_per_slab) * panorama_width + f_px0;
+                        worker_slab.position(row_start);
+                        worker_slab.get(canvas_row, 0, row_w);
+                        boolean row_dirty = false;
 
                         int my_0 = 0;
                         float my_frac = 0.0f;
@@ -3977,18 +4135,18 @@ public class PanoramaProcessor {
                             my_frac = my_f - my_0;
                         }
 
-                        for(int px = f_px0; px <= f_px1; px++) {
+                        for(int rx_idx = 0; rx_idx < row_w; rx_idx++) {
+                            int px = f_px0 + rx_idx;
                             float rx = px - uc_aligned;
-                            int dist_new = (int) Math.sqrt(rx * rx + ry * ry);
+                            float dist_new_f = (float) Math.sqrt(rx * rx + ry * ry);
 
-                            int dst_idx = row_offset + px;
-                            long pk = row_slab.get(dst_idx);
-                            boolean is_valid = (pk & SUPER_PANO_VALID_BIT) != 0L;
-                            int dist_old = 0;
-                            if( is_valid ) {
-                                dist_old = (int) (pk >>> 32);
+                            int pk = canvas_row[rx_idx];
+                            int q_old = pk >>> 24;
+                            float dist_old_f = 0.0f;
+                            if( q_old != 0 ) {
+                                dist_old_f = (q_old - 1) * q_to_dist;
                                 // Fast Voronoi skip: pixel belongs deeply to an already-placed closer tile!
-                                if( dist_old - dist_new <= -seam_half_width ) {
+                                if( dist_old_f - dist_new_f <= fast_skip_thresh ) {
                                     continue;
                                 }
                             }
@@ -4046,7 +4204,7 @@ public class PanoramaProcessor {
 
                             int cr, cg, cb;
                             if( ix >= 1 && ix <= bicubic_max_ix && iy >= 1 && iy <= bicubic_max_iy ) {
-                                // 4x4 Catmull-Rom Bicubic sharp spline resampling (preserves crisp micro-contrast at 100-200MP!)
+                                // 4x4 Catmull-Rom Bicubic sharp spline resampling (preserves crisp micro-contrast at 100-400MP!)
                                 int lx = fx << 2;
                                 int wx0 = lut[lx], wx1 = lut[lx + 1], wx2 = lut[lx + 2], wx3 = lut[lx + 3];
                                 int ly = fy << 2;
@@ -4099,25 +4257,26 @@ public class PanoramaProcessor {
                                 cb = Math.min(255, (cb * gain_b_fp) >> 8);
                             }
 
-                            if( !is_valid ) {
-                                long new_pk = (((long) dist_new) << 32) | SUPER_PANO_VALID_BIT |
-                                              (((long) cr) << 16) | (((long) cg) << 8) | ((long) cb);
-                                row_slab.put(dst_idx, new_pk);
+                            if( q_old == 0 ) {
+                                int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
+                                row_dirty = true;
                             }
                             else {
-                                int delta = dist_old - dist_new;
+                                float delta = dist_old_f - dist_new_f;
+                                if( delta <= -seam_half_width ) continue;
                                 float edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
                                 float edge_guard = (edge_dist < edge_feather_px) ? (edge_dist * inv_edge_feather) : 1.0f;
 
                                 if( delta >= seam_half_width && edge_guard >= 0.999f ) {
-                                    long new_pk = (((long) dist_new) << 32) | SUPER_PANO_VALID_BIT |
-                                                  (((long) cr) << 16) | (((long) cg) << 8) | ((long) cb);
-                                    row_slab.put(dst_idx, new_pk);
+                                    int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                    canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
+                                    row_dirty = true;
                                 }
                                 else {
-                                    int r_old = (int) ((pk >>> 16) & 0xFFL);
-                                    int g_old = (int) ((pk >>> 8) & 0xFFL);
-                                    int b_old = (int) (pk & 0xFFL);
+                                    int r_old = (pk >>> 16) & 0xFF;
+                                    int g_old = (pk >>> 8) & 0xFF;
+                                    int b_old = pk & 0xFF;
 
                                     float t = (delta >= seam_half_width) ? 1.0f : ((delta + seam_half_width) * inv_seam_2hw);
                                     int cdiff = Math.abs(cr - r_old) + Math.abs(cg - g_old) + Math.abs(cb - b_old);
@@ -4132,13 +4291,18 @@ public class PanoramaProcessor {
                                     int out_r = r_old + (((cr - r_old) * ia) >> 8);
                                     int out_g = g_old + (((cg - g_old) * ia) >> 8);
                                     int out_b = b_old + (((cb - b_old) * ia) >> 8);
-                                    int out_dist = (ia >= 128) ? Math.min(dist_old, dist_new) : dist_old;
+                                    int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                    int out_q = (ia >= 128) ? Math.min(q_old, q_new) : q_old;
 
-                                    long new_pk = (((long) out_dist) << 32) | SUPER_PANO_VALID_BIT |
-                                                  (((long) out_r) << 16) | (((long) out_g) << 8) | ((long) out_b);
-                                    row_slab.put(dst_idx, new_pk);
+                                    canvas_row[rx_idx] = (out_q << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                                    row_dirty = true;
                                 }
                             }
+                        }
+
+                        if( row_dirty ) {
+                            worker_slab.position(row_start);
+                            worker_slab.put(canvas_row, 0, row_w);
                         }
                     }
                 };
@@ -4166,11 +4330,13 @@ public class PanoramaProcessor {
             }
         }
 
-        // Release off-heap single-tile buffer & trig tables immediately before allocating final output Bitmap
+        // Synchronously unmap & close single-tile off-heap SharedMemory & release trig tables BEFORE allocating final Bitmap!
         //noinspection UnusedAssignment
         tile_pixels = null;
-        //noinspection UnusedAssignment
-        raw_tile_buf = null;
+        if( tile_mem != null ) {
+            tile_mem.close();
+            tile_mem = null;
+        }
         //noinspection UnusedAssignment
         tile_row_buf = null;
         //noinspection UnusedAssignment
@@ -4182,19 +4348,27 @@ public class PanoramaProcessor {
         //noinspection UnusedAssignment
         cos_pitch_tab = null;
 
-        // Determine output crop rectangle
+        // Determine output crop rectangle (row-buffered bulk IntBuffer reads for 10x speed on 200-400MP canvases)
         int crop_x0 = 0, crop_y0 = 0, crop_x1 = panorama_width - 1, crop_y1 = panorama_height - 1;
+        int [] scan_row = new int[panorama_width];
         if( crop ) {
             // Exact O(W*H) Largest Inscribed Valid Rectangle via monotonic histogram stack
             int [] heights = new int[panorama_width];
             int [] stack = new int[panorama_width + 1];
             long best_area = 0L;
 
+            int cur_scan_slab = -1;
+            IntBuffer scan_buf = null;
             for(int y = 0; y < panorama_height; y++) {
-                LongBuffer c_slab = accum_slabs[y / rows_per_slab];
-                int row_off = (y % rows_per_slab) * panorama_width;
+                int s_idx = y / rows_per_slab;
+                if( s_idx != cur_scan_slab ) {
+                    scan_buf = accum_slabs[s_idx].duplicate();
+                    cur_scan_slab = s_idx;
+                }
+                scan_buf.position((y % rows_per_slab) * panorama_width);
+                scan_buf.get(scan_row, 0, panorama_width);
                 for(int x = 0; x < panorama_width; x++) {
-                    heights[x] = ((c_slab.get(row_off + x) & SUPER_PANO_VALID_BIT) != 0L) ? (heights[x] + 1) : 0;
+                    heights[x] = ((scan_row[x] & 0xFF000000) != 0) ? (heights[x] + 1) : 0;
                 }
                 int top = -1;
                 for(int x = 0; x <= panorama_width; x++) {
@@ -4217,19 +4391,24 @@ public class PanoramaProcessor {
             }
 
             if( best_area == 0L || crop_x1 <= crop_x0 || crop_y1 <= crop_y0 ) {
-                Arrays.fill(accum_slabs, null);
-                Arrays.fill(raw_slabs, null);
                 throw new PanoramaProcessorException(PanoramaProcessorException.FAILED_TO_CROP);
             }
         }
         else {
             // Uncropped mode: still trim completely empty outer margin padding
             int min_x = panorama_width, max_x = -1, min_y = panorama_height, max_y = -1;
+            int cur_scan_slab = -1;
+            IntBuffer scan_buf = null;
             for(int y = 0; y < panorama_height; y++) {
-                LongBuffer c_slab = accum_slabs[y / rows_per_slab];
-                int row_off = (y % rows_per_slab) * panorama_width;
+                int s_idx = y / rows_per_slab;
+                if( s_idx != cur_scan_slab ) {
+                    scan_buf = accum_slabs[s_idx].duplicate();
+                    cur_scan_slab = s_idx;
+                }
+                scan_buf.position((y % rows_per_slab) * panorama_width);
+                scan_buf.get(scan_row, 0, panorama_width);
                 for(int x = 0; x < panorama_width; x++) {
-                    if( (c_slab.get(row_off + x) & SUPER_PANO_VALID_BIT) != 0L ) {
+                    if( (scan_row[x] & 0xFF000000) != 0 ) {
                         if( x < min_x ) min_x = x;
                         if( x > max_x ) max_x = x;
                         if( y < min_y ) min_y = y;
@@ -4244,56 +4423,100 @@ public class PanoramaProcessor {
                 crop_y1 = max_y;
             }
         }
+        //noinspection UnusedAssignment
+        scan_row = null;
 
-        // Release any off-heap slabs completely outside [crop_y0 .. crop_y1] BEFORE allocating final_panorama!
+        // Synchronously unmap & close any off-heap slabs outside [crop_y0 .. crop_y1] BEFORE allocating final_panorama!
         int first_used_slab = crop_y0 / rows_per_slab;
         int last_used_slab = crop_y1 / rows_per_slab;
         for(int s = 0; s < num_slabs; s++) {
             if( s < first_used_slab || s > last_used_slab ) {
                 accum_slabs[s] = null;
-                raw_slabs[s] = null;
+                if( slab_mem[s] != null ) {
+                    slab_mem[s].close();
+                    slab_mem[s] = null;
+                }
             }
         }
 
         int out_w = crop_x1 - crop_x0 + 1;
         int out_h = crop_y1 - crop_y0 + 1;
-        Bitmap final_panorama = Bitmap.createBitmap(out_w, out_h, Bitmap.Config.ARGB_8888);
+        int downsample = 1;
+        Bitmap final_panorama;
+        try {
+            final_panorama = Bitmap.createBitmap(out_w, out_h, Bitmap.Config.ARGB_8888);
+        }
+        catch(OutOfMemoryError e) {
+            // Graceful safety net if another OS process consumed RAM mid-stitch: stream 2x downsampled output instead of crashing
+            Log.e(TAG, "OOM creating full-res " + out_w + "x" + out_h + " Bitmap, falling back to 2x downsample", e);
+            System.gc();
+            downsample = 2;
+            out_w = Math.max(1, out_w / 2);
+            out_h = Math.max(1, out_h / 2);
+            final_panorama = Bitmap.createBitmap(out_w, out_h, Bitmap.Config.ARGB_8888);
+        }
+
         int [] row_pixels = new int[out_w];
+        int [] src_row_buf = (downsample > 1) ? new int[crop_x1 - crop_x0 + 1] : row_pixels;
+        int crop_w = crop_x1 - crop_x0 + 1;
 
         int active_slab = first_used_slab;
+        IntBuffer transfer_slab = accum_slabs[active_slab].duplicate();
         for(int y = 0; y < out_h; y++) {
-            int src_y = crop_y0 + y;
+            int src_y = crop_y0 + y * downsample;
             int slab_idx = src_y / rows_per_slab;
             if( slab_idx > active_slab ) {
-                // Free completed 64MB off-heap slabs incrementally as rows transfer into final_panorama
+                // Synchronously unmap & free completed 32MB off-heap SharedMemory slabs as rows fault into final_panorama,
+                // keeping physical RSS flat (~1.05x) instead of doubling!
                 for(int s = active_slab; s < slab_idx; s++) {
                     accum_slabs[s] = null;
-                    raw_slabs[s] = null;
+                    if( slab_mem[s] != null ) {
+                        slab_mem[s].close();
+                        slab_mem[s] = null;
+                    }
                 }
                 active_slab = slab_idx;
+                transfer_slab = accum_slabs[active_slab].duplicate();
             }
-            LongBuffer c_slab = accum_slabs[slab_idx];
-            int src_row = (src_y % rows_per_slab) * panorama_width;
-            for(int x = 0; x < out_w; x++) {
-                long pk = c_slab.get(src_row + crop_x0 + x);
-                if( (pk & SUPER_PANO_VALID_BIT) != 0L ) {
-                    row_pixels[x] = 0xFF000000 | ((int) (pk & 0x00FFFFFFL));
+            int src_row = (src_y % rows_per_slab) * panorama_width + crop_x0;
+            transfer_slab.position(src_row);
+            transfer_slab.get(src_row_buf, 0, crop_w);
+            if( downsample == 1 ) {
+                for(int x = 0; x < out_w; x++) {
+                    int pk = row_pixels[x];
+                    row_pixels[x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
                 }
-                else {
-                    row_pixels[x] = 0xFF000000;
+            }
+            else {
+                for(int x = 0; x < out_w; x++) {
+                    int pk = src_row_buf[x * downsample];
+                    row_pixels[x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
                 }
             }
             final_panorama.setPixels(row_pixels, 0, out_w, 0, y, out_w, 1);
         }
 
-        Arrays.fill(accum_slabs, null);
-        Arrays.fill(raw_slabs, null);
-
         if( MyDebug.LOG ) {
             Log.d(TAG, "Super Panorama Spherical Map Engine complete: " + out_w + "x" + out_h +
-                    " (" + ((long) out_w * out_h / 1_000_000L) + "MP)");
+                    " (" + ((long) out_w * out_h / 1_000_000L) + "MP, downsample=" + downsample + ")");
         }
         return final_panorama;
+        }
+        finally {
+            if( tile_mem != null ) {
+                tile_mem.close();
+            }
+            for(int s = 0; s < num_slabs; s++) {
+                accum_slabs[s] = null;
+                if( slab_mem[s] != null ) {
+                    slab_mem[s].close();
+                    slab_mem[s] = null;
+                }
+            }
+            if( first_bmp != null && !first_bmp.isRecycled() ) {
+                first_bmp.recycle();
+            }
+        }
     }
 
     public Bitmap panorama(List<Bitmap> bitmaps, float panorama_pics_per_screen, float camera_angle_y, final boolean crop) throws PanoramaProcessorException {

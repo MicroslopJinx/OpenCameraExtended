@@ -15,7 +15,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringWriter;
 import java.io.Writer;
-import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -147,7 +146,7 @@ public class ImageSaver extends Thread {
         int super_panorama_cols; // used for super panorama
         int super_panorama_rows; // used for super panorama
         float super_panorama_resolution_scale = 1.0f; // used for super panorama
-        final List<ByteBuffer> native_jpeg_buffers = new ArrayList<>(); // off-heap native RAM tile storage for panorama
+        final List<File> tile_jpeg_files = new ArrayList<>(); // disk-spilled temp files for panorama tiles (0 MB ART heap & 0 MB RAM)
         final boolean is_front_facing;
         boolean mirror;
         final Date current_date;
@@ -296,8 +295,15 @@ public class ImageSaver extends Thread {
             copied.super_panorama_cols = this.super_panorama_cols;
             copied.super_panorama_rows = this.super_panorama_rows;
             copied.super_panorama_resolution_scale = this.super_panorama_resolution_scale;
-            copied.native_jpeg_buffers.addAll(this.native_jpeg_buffers);
+            copied.tile_jpeg_files.addAll(this.tile_jpeg_files);
             return copied;
+        }
+
+        File getTileJpegFile(int index) {
+            if( index >= 0 && index < tile_jpeg_files.size() ) {
+                return tile_jpeg_files.get(index);
+            }
+            return null;
         }
 
         byte [] getJpegImage(int index) {
@@ -306,14 +312,27 @@ public class ImageSaver extends Thread {
             byte [] heap_bytes = jpeg_images.get(index);
             if( heap_bytes != null )
                 return heap_bytes;
-            if( index < native_jpeg_buffers.size() ) {
-                ByteBuffer direct = native_jpeg_buffers.get(index);
-                if( direct != null ) {
-                    ByteBuffer dup = direct.duplicate();
-                    dup.rewind();
-                    byte [] out = new byte[dup.remaining()];
-                    dup.get(out);
-                    return out;
+            if( index < tile_jpeg_files.size() ) {
+                File file = tile_jpeg_files.get(index);
+                if( file != null && file.exists() ) {
+                    long len = file.length();
+                    if( len > 0L && len <= Integer.MAX_VALUE ) {
+                        byte [] out = new byte[(int) len];
+                        try( InputStream in = new BufferedInputStream(new FileInputStream(file), 65536) ) {
+                            int offset = 0;
+                            while( offset < out.length ) {
+                                int n = in.read(out, offset, out.length - offset);
+                                if( n < 0 ) break;
+                                offset += n;
+                            }
+                            if( offset == out.length ) {
+                                return out;
+                            }
+                        }
+                        catch(IOException e) {
+                            MyDebug.logStackTrace(TAG, "failed to read panorama tile temp file", e);
+                        }
+                    }
                 }
             }
             return null;
@@ -326,9 +345,24 @@ public class ImageSaver extends Thread {
             if( jpeg_images != null && index < jpeg_images.size() ) {
                 jpeg_images.set(index, null);
             }
-            if( index < native_jpeg_buffers.size() ) {
-                native_jpeg_buffers.set(index, null);
+            if( index < tile_jpeg_files.size() ) {
+                File f = tile_jpeg_files.set(index, null);
+                if( f != null ) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
             }
+        }
+
+        void cleanupTileFiles() {
+            for(int i = 0; i < tile_jpeg_files.size(); i++) {
+                File f = tile_jpeg_files.get(i);
+                if( f != null ) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+            tile_jpeg_files.clear();
         }
     }
 
@@ -842,17 +876,32 @@ public class ImageSaver extends Thread {
         }
         if( pending_image_average_request.process_type == Request.ProcessType.PANORAMA &&
                 image != null && !pending_image_average_request.jpeg_images.isEmpty() ) {
-            // Move panorama tile JPEGs (1..N-1) off the ART Java heap into native direct system RAM immediately
-            ByteBuffer direct = ByteBuffer.allocateDirect(image.length);
-            direct.put(image);
-            direct.flip();
-            pending_image_average_request.jpeg_images.add(null);
-            pending_image_average_request.native_jpeg_buffers.add(direct);
+            // Spill panorama tile JPEGs (1..N-1) to cache temp files: 0 MB ART Java heap & 0 MB RAM!
+            // (On Android ART, ByteBuffer.allocateDirect allocates inside the 512MB Java heap via newNonMovableArray.)
+            File tile_file = null;
+            try {
+                File temp = File.createTempFile("opencamera_pano_tile_", ".jpg", main_activity.getCacheDir());
+                try( OutputStream out = new BufferedOutputStream(new FileOutputStream(temp), 65536) ) {
+                    out.write(image);
+                }
+                tile_file = temp;
+            }
+            catch(IOException e) {
+                MyDebug.logStackTrace(TAG, "failed to spill panorama tile JPEG to cache file, falling back to heap", e);
+            }
+            if( tile_file != null ) {
+                pending_image_average_request.jpeg_images.add(null);
+                pending_image_average_request.tile_jpeg_files.add(tile_file);
+            }
+            else {
+                pending_image_average_request.jpeg_images.add(image);
+                pending_image_average_request.tile_jpeg_files.add(null);
+            }
         }
         else {
             pending_image_average_request.jpeg_images.add(image);
             if( pending_image_average_request.process_type == Request.ProcessType.PANORAMA ) {
-                pending_image_average_request.native_jpeg_buffers.add(null);
+                pending_image_average_request.tile_jpeg_files.add(null);
             }
         }
         if( gyro_rotation_matrix != null ) {
@@ -893,7 +942,10 @@ public class ImageSaver extends Thread {
     void flushImageBatch() {
         if( MyDebug.LOG )
             Log.d(TAG, "flushImageBatch");
-        // aside from resetting the state, this allows the allocated JPEG data to be garbage collected
+        // aside from resetting the state, this allows the allocated JPEG data and temp files to be reclaimed
+        if( pending_image_average_request != null ) {
+            pending_image_average_request.cleanupTileFiles();
+        }
         pending_image_average_request = null;
     }
 
@@ -1713,8 +1765,8 @@ public class ImageSaver extends Thread {
                 Log.d(TAG, "panorama_dir_left_to_right: " + request.panorama_dir_left_to_right);
             if( !request.panorama_dir_left_to_right ) {
                 Collections.reverse(request.jpeg_images);
-                if( !request.native_jpeg_buffers.isEmpty() ) {
-                    Collections.reverse(request.native_jpeg_buffers);
+                if( !request.tile_jpeg_files.isEmpty() ) {
+                    Collections.reverse(request.tile_jpeg_files);
                 }
                 // shouldn't use gyro_rotation_matrix from this point, but keep in sync with jpeg_images just in case
                 Collections.reverse(request.gyro_rotation_matrix);
@@ -1723,117 +1775,128 @@ public class ImageSaver extends Thread {
             final byte [] first_exif_jpeg = request.getJpegImage(0);
 
             Bitmap panorama;
-            if( request.super_panorama_cols > 1 && request.super_panorama_rows > 1 ) {
-                // Stream Super Panorama 1 JPEG tile at a time from off-heap native RAM buffers
-                try {
-                    final Request f_req = request;
-                    PanoramaProcessor.SuperPanoramaTileSource tile_source = new PanoramaProcessor.SuperPanoramaTileSource() {
-                        @Override
-                        public int count() {
-                            return f_req.jpeg_images.size();
-                        }
-
-                        @Override
-                        public Bitmap loadTile(int index) {
-                            byte [] data = f_req.getJpegImage(index);
-                            if( data == null )
-                                return null;
-                            Bitmap bmp = ImageUtils.loadBitmap(data, false, f_req.sample_factor);
-                            if( bmp != null && first_exif_jpeg != null ) {
-                                bmp = ImageUtils.rotateForExif(bmp, first_exif_jpeg);
+            try {
+                if( request.super_panorama_cols > 1 && request.super_panorama_rows > 1 ) {
+                    // Stream Super Panorama 1 JPEG tile at a time directly from cache temp files (0 MB ART heap!)
+                    final int exif_orientation = ImageUtils.getExifOrientation(first_exif_jpeg);
+                    try {
+                        final Request f_req = request;
+                        PanoramaProcessor.SuperPanoramaTileSource tile_source = new PanoramaProcessor.SuperPanoramaTileSource() {
+                            @Override
+                            public int count() {
+                                return f_req.jpeg_images.size();
                             }
-                            return bmp;
-                        }
 
-                        @Override
-                        public void releaseTile(int index) {
-                            f_req.releaseTileJpeg(index);
+                            @Override
+                            public Bitmap loadTile(int index) {
+                                Bitmap bmp;
+                                File tile_file = f_req.getTileJpegFile(index);
+                                if( tile_file != null && tile_file.exists() ) {
+                                    bmp = ImageUtils.loadBitmap(tile_file, false, f_req.sample_factor);
+                                }
+                                else {
+                                    byte [] data = f_req.getJpegImage(index);
+                                    if( data == null )
+                                        return null;
+                                    bmp = ImageUtils.loadBitmap(data, false, f_req.sample_factor);
+                                }
+                                if( bmp != null ) {
+                                    bmp = ImageUtils.rotateForOrientation(bmp, exif_orientation);
+                                }
+                                return bmp;
+                            }
+
+                            @Override
+                            public void releaseTile(int index) {
+                                f_req.releaseTileJpeg(index);
+                            }
+                        };
+                        panorama = panoramaProcessor.superPanoramaSource(
+                                tile_source,
+                                request.gyro_rotation_matrix,
+                                MyApplicationInterface.getSuperPanoramaPicsPerScreen(),
+                                request.camera_view_angle_x,
+                                request.camera_view_angle_y,
+                                request.panorama_crop,
+                                request.super_panorama_cols,
+                                request.super_panorama_rows,
+                                request.super_panorama_resolution_scale);
+                    }
+                    catch(PanoramaProcessorException e) {
+                        MyDebug.logStackTrace(TAG, "PanoramaProcessorException from superPanoramaSource", e);
+                        if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP || e.getCode() == PanoramaProcessorException.INVALID_N_IMAGES ) {
+                            main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
+                            Log.e(TAG, "super panorama failed: " + e.getCode());
+                            System.gc();
+                            main_activity.savingImage(false);
+                            return false;
                         }
-                    };
-                    panorama = panoramaProcessor.superPanoramaSource(
-                            tile_source,
-                            request.gyro_rotation_matrix,
-                            MyApplicationInterface.getSuperPanoramaPicsPerScreen(),
-                            request.camera_view_angle_x,
-                            request.camera_view_angle_y,
-                            request.panorama_crop,
-                            request.super_panorama_cols,
-                            request.super_panorama_rows,
-                            request.super_panorama_resolution_scale);
+                        else {
+                            throw new RuntimeException();
+                        }
+                    }
+                    if( MyDebug.LOG ) {
+                        Log.d(TAG, "panorama performance: time after creating super panorama image: " + (System.currentTimeMillis() - time_s));
+                    }
                 }
-                catch(PanoramaProcessorException e) {
-                    MyDebug.logStackTrace(TAG, "PanoramaProcessorException from superPanoramaSource", e);
-                    if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP || e.getCode() == PanoramaProcessorException.INVALID_N_IMAGES ) {
-                        main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
-                        Log.e(TAG, "super panorama failed: " + e.getCode());
-                        request.native_jpeg_buffers.clear();
-                        System.gc();
+                else {
+                    List<byte []> resolved_jpegs = new ArrayList<>(request.jpeg_images.size());
+                    for(int i=0;i<request.jpeg_images.size();i++) {
+                        resolved_jpegs.add(request.getJpegImage(i));
+                    }
+                    request.cleanupTileFiles();
+
+                    // need all to be mutable - n.b., in practice setting to -1
+                    // doesn't cause a problem on some devices e.g. Galaxy S24+ because the bitmaps may be made
+                    // mutable in rotateForExif, but this can be reproduced on on emulator at least
+                    List<Bitmap> bitmaps = ImageUtils.loadBitmaps(resolved_jpegs, -2, request.sample_factor);
+                    resolved_jpegs.clear();
+                    if( bitmaps == null ) {
+                        if( MyDebug.LOG )
+                            Log.e(TAG, "failed to load bitmaps");
                         main_activity.savingImage(false);
                         return false;
                     }
-                    else {
-                        throw new RuntimeException();
+                    if( MyDebug.LOG ) {
+                        Log.d(TAG, "panorama performance: time after decompressing base exposures: " + (System.currentTimeMillis() - time_s));
                     }
-                }
-                request.native_jpeg_buffers.clear();
-                if( MyDebug.LOG ) {
-                    Log.d(TAG, "panorama performance: time after creating super panorama image: " + (System.currentTimeMillis() - time_s));
+
+                    // rotate the bitmaps if necessary for exif tags
+                    for(int i=0;i<bitmaps.size();i++) {
+                        Bitmap bitmap = bitmaps.get(i);
+                        bitmap = ImageUtils.rotateForExif(bitmap, first_exif_jpeg);
+                        bitmaps.set(i, bitmap);
+                    }
+                    if( MyDebug.LOG ) {
+                        Log.d(TAG, "panorama performance: time after rotating for exif: " + (System.currentTimeMillis() - time_s));
+                    }
+
+                    try {
+                        panorama = panoramaProcessor.panorama(bitmaps, MyApplicationInterface.getPanoramaPicsPerScreen(), request.camera_view_angle_y, request.panorama_crop, request.super_panorama_cols, request.super_panorama_rows);
+                    }
+                    catch(PanoramaProcessorException e) {
+                        MyDebug.logStackTrace(TAG, "PanoramaProcessorException from panorama", e);
+                        if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP ) {
+                            main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
+                            Log.e(TAG, "panorama failed: " + e.getCode());
+                            bitmaps.clear();
+                            System.gc();
+                            main_activity.savingImage(false);
+                            return false;
+                        }
+                        else {
+                            // throw RuntimeException, as we shouldn't ever get the error INVALID_N_IMAGES, if we do it's a programming error
+                            throw new RuntimeException();
+                        }
+                    }
+                    if( MyDebug.LOG ) {
+                        Log.d(TAG, "panorama performance: time after creating panorama image: " + (System.currentTimeMillis() - time_s));
+                    }
+                    bitmaps.clear();
                 }
             }
-            else {
-                List<byte []> resolved_jpegs = new ArrayList<>(request.jpeg_images.size());
-                for(int i=0;i<request.jpeg_images.size();i++) {
-                    resolved_jpegs.add(request.getJpegImage(i));
-                }
-                request.native_jpeg_buffers.clear();
-
-                // need all to be mutable - n.b., in practice setting to -1
-                // doesn't cause a problem on some devices e.g. Galaxy S24+ because the bitmaps may be made
-                // mutable in rotateForExif, but this can be reproduced on on emulator at least
-                List<Bitmap> bitmaps = ImageUtils.loadBitmaps(resolved_jpegs, -2, request.sample_factor);
-                resolved_jpegs.clear();
-                if( bitmaps == null ) {
-                    if( MyDebug.LOG )
-                        Log.e(TAG, "failed to load bitmaps");
-                    main_activity.savingImage(false);
-                    return false;
-                }
-                if( MyDebug.LOG ) {
-                    Log.d(TAG, "panorama performance: time after decompressing base exposures: " + (System.currentTimeMillis() - time_s));
-                }
-
-                // rotate the bitmaps if necessary for exif tags
-                for(int i=0;i<bitmaps.size();i++) {
-                    Bitmap bitmap = bitmaps.get(i);
-                    bitmap = ImageUtils.rotateForExif(bitmap, first_exif_jpeg);
-                    bitmaps.set(i, bitmap);
-                }
-                if( MyDebug.LOG ) {
-                    Log.d(TAG, "panorama performance: time after rotating for exif: " + (System.currentTimeMillis() - time_s));
-                }
-
-                try {
-                    panorama = panoramaProcessor.panorama(bitmaps, MyApplicationInterface.getPanoramaPicsPerScreen(), request.camera_view_angle_y, request.panorama_crop, request.super_panorama_cols, request.super_panorama_rows);
-                }
-                catch(PanoramaProcessorException e) {
-                    MyDebug.logStackTrace(TAG, "PanoramaProcessorException from panorama", e);
-                    if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP ) {
-                        main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
-                        Log.e(TAG, "panorama failed: " + e.getCode());
-                        bitmaps.clear();
-                        System.gc();
-                        main_activity.savingImage(false);
-                        return false;
-                    }
-                    else {
-                        // throw RuntimeException, as we shouldn't ever get the error INVALID_N_IMAGES, if we do it's a programming error
-                        throw new RuntimeException();
-                    }
-                }
-                if( MyDebug.LOG ) {
-                    Log.d(TAG, "panorama performance: time after creating panorama image: " + (System.currentTimeMillis() - time_s));
-                }
-                bitmaps.clear();
+            finally {
+                request.cleanupTileFiles();
             }
             if( MyDebug.LOG )
                 Log.d(TAG, "panorama: " + panorama);
@@ -2403,6 +2466,10 @@ public class ImageSaver extends Thread {
                     // crashes seem to all be Android 7.1 or earlier, so maybe this is a bug that's been fixed - but catch it anyway
                     // as it's grown popular
                     MyDebug.logStackTrace(TAG, "can't create thumbnail bitmap due to IllegalArgumentException?!", e);
+                    thumbnail = null;
+                }
+                catch(OutOfMemoryError e) {
+                    MyDebug.logStackTrace(TAG, "can't create thumbnail bitmap due to OutOfMemoryError", e);
                     thumbnail = null;
                 }
             }
