@@ -2144,20 +2144,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             int r = step_idx / C;
             int c = (r % 2 == 0) ? (step_idx % C) : ((C - 1) - (step_idx % C));
 
-            float c_mid = (C - 1) / 2.0f;
-            float r_mid = (R - 1) / 2.0f;
-
             float camera_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
-            // Panorama locks capture to portrait orientation: horizontal yaw across the portrait frame spans
-            // the shorter sensor dimension (camera_angle_y), and vertical pitch spans the longer dimension (camera_angle_x).
-            float horiz_fov_deg = Math.min(camera_angle_x, camera_angle_y);
-            float vert_fov_deg = Math.max(camera_angle_x, camera_angle_y);
-            float pics_per_screen = computeSuperPanoramaPicsPerScreen(camera_angle_x, camera_angle_y);
-            float step_angle_x = horiz_fov_deg / pics_per_screen;
-            float step_angle_y = vert_fov_deg / pics_per_screen;
-
-            float angle_x_deg = (c - c_mid) * step_angle_x;
-            float angle_y_deg = (r_mid - r) * step_angle_y;
+            float [] grid_angles = computeSuperPanoramaGridAnglesDeg(c, r, C, R, camera_angle_x, camera_angle_y);
+            float angle_x_deg = grid_angles[0];
+            float angle_y_deg = grid_angles[1];
 
             float rad_x = (float) Math.toRadians(angle_x_deg);
             float rad_y = (float) Math.toRadians(angle_y_deg);
@@ -2172,7 +2162,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         }
 
         float target_angle_deg = getPanoramaMaxAnglePref();
-        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        float eff_pics_per_screen = computePanoramaPicsPerScreen(camera_angle_y);
+        float nominal_step_deg = camera_angle_y / eff_pics_per_screen;
         int total_steps = Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
 
         if( n_panorama_pics > total_steps ) {
@@ -2267,28 +2258,150 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return panorama_pics_per_screen;
     }
 
+    /** Computes FOV-adaptive 1D Panorama tile density (pics per screen).
+     *  Keeps telephoto and normal lenses (portrait horizontal FOV <= 48 deg) at the baseline 3.33 pics/screen,
+     *  while spacing dots closer together on wide (1x) and ultra-wide (0.6x) lenses so the horizontal step
+     *  stays <= 14.5 deg, keeping seams out of distorted lens edges and corners.
+     */
+    public static float computePanoramaPicsPerScreen(float camera_angle_y_deg) {
+        if( camera_angle_y_deg <= 0.0f ) {
+            return panorama_pics_per_screen;
+        }
+        float cap_by_max_step = camera_angle_y_deg / 14.5f;
+        return Math.min(7.5f, Math.max(panorama_pics_per_screen, cap_by_max_step));
+    }
+
     public static float getSuperPanoramaPicsPerScreen() {
         return super_panorama_pics_per_screen;
     }
 
-    /** Computes FOV-adaptive Super Panorama tile density (pics per screen).
-     *  Keeps telephoto lenses (3x+, max FOV <= 32 deg) at the baseline 2.2 pics/screen, while spacing
-     *  dots closer together for wider lenses (1x ~70 deg, 0.6x ~102 deg) so the per-tile angular step
-     *  stays <= ~18 deg, grids stay comfortable to aim, and wide-angle edge distortion is avoided.
-     */
-    public static float computeSuperPanoramaPicsPerScreen(float camera_angle_x_deg, float camera_angle_y_deg) {
+    private static float computeSuperPanoramaWideFactor(float camera_angle_x_deg, float camera_angle_y_deg) {
         float max_fov = Math.max(camera_angle_x_deg, camera_angle_y_deg);
-        if( max_fov <= 0.0f ) {
-            return super_panorama_pics_per_screen;
-        }
-        final float baseline = super_panorama_pics_per_screen; // 2.2f
-        final float ref_fov = 32.0f;
+        final float ref_fov = 32.0f; // ~3x telephoto threshold
         if( max_fov <= ref_fov ) {
+            return 0.0f;
+        }
+        return Math.min(1.0f, (max_fov - ref_fov) / 70.0f);
+    }
+
+    /** Inner (middle-of-grid) tile density (pics per screen) for Super Panorama.
+     *  Telephoto (3x+, max FOV <= 32 deg) stays at 2.2. Below 3x (2x, 1x, 0.6x), interior steps remain
+     *  comparatively sparse (~25-26 deg vertical step) so the panorama covers generous scene width while
+     *  keeping clean overlap in the low-distortion center.
+     */
+    public static float computeSuperPanoramaInnerPicsPerScreen(float camera_angle_x_deg, float camera_angle_y_deg) {
+        float max_fov = Math.max(camera_angle_x_deg, camera_angle_y_deg);
+        final float baseline = super_panorama_pics_per_screen; // 2.2f
+        if( max_fov <= 32.0f ) {
             return baseline;
         }
-        float ramp = baseline + (max_fov - ref_fov) * (1.70f / 38.0f);
-        float cap_by_max_step = max_fov / 18.0f;
-        return Math.min(6.5f, Math.max(baseline, Math.max(ramp, cap_by_max_step)));
+        float wide_t = computeSuperPanoramaWideFactor(camera_angle_x_deg, camera_angle_y_deg);
+        float ramp = baseline + wide_t;
+        float cap_by_max_step = max_fov / 26.0f;
+        return Math.min(4.2f, Math.max(baseline, Math.max(ramp, cap_by_max_step)));
+    }
+
+    /** Outer (edge/corner-of-grid) tile density (pics per screen) for Super Panorama.
+     *  Telephoto (3x+, max FOV <= 32 deg) stays uniform at 2.2. Below 3x (1x, 0.6x), outer row/column
+     *  steps tighten to <= 13 deg (~81-87% overlap) so distorted wide/ultra-wide edges and corners lock
+     *  cleanly without misalignment or cut-off.
+     */
+    public static float computeSuperPanoramaOuterPicsPerScreen(float camera_angle_x_deg, float camera_angle_y_deg) {
+        float max_fov = Math.max(camera_angle_x_deg, camera_angle_y_deg);
+        final float baseline = super_panorama_pics_per_screen; // 2.2f
+        if( max_fov <= 32.0f ) {
+            return baseline;
+        }
+        float wide_t = computeSuperPanoramaWideFactor(camera_angle_x_deg, camera_angle_y_deg);
+        float inner = computeSuperPanoramaInnerPicsPerScreen(camera_angle_x_deg, camera_angle_y_deg);
+        float ramp = baseline + wide_t * 4.2f;
+        float cap_by_max_step = max_fov / 13.0f;
+        return Math.min(9.0f, Math.max(inner, Math.max(ramp, cap_by_max_step)));
+    }
+
+    /** Computes FOV-adaptive Super Panorama nominal tile density (pics per screen).
+     *  Returns the outer-ring density (baseline 2.2 at 3x+, tighter for wide/ultra-wide).
+     */
+    public static float computeSuperPanoramaPicsPerScreen(float camera_angle_x_deg, float camera_angle_y_deg) {
+        return computeSuperPanoramaOuterPicsPerScreen(camera_angle_x_deg, camera_angle_y_deg);
+    }
+
+    /** Computes the signed angular offset (degrees, centered at 0) for index {@code idx} along a 1D
+     *  Super Panorama axis of {@code count} dots.
+     *  For telephoto (3x+, max FOV <= 32 deg), spacing is uniform.
+     *  For wider zoom levels (< 3x):
+     *   - On 4-dot and 5-dot axes (e.g. 4x4, 5x5, rows of 3x4/3x5), interior gaps are sparser and
+     *     the outermost gaps have tighter overlap ([outer, inner, ..., outer]).
+     *   - On 3-dot axes (3x3, cols of 3x4/3x5), uses a balanced mid-density step (paired with
+     *     outer-row corner pull-in in {@link #computeSuperPanoramaGridAnglesDeg}).
+     */
+    public static float computeSuperPanoramaAxisOffsetDeg(
+            int idx, int count, float axis_fov_deg,
+            float camera_angle_x_deg, float camera_angle_y_deg) {
+        if( count <= 1 || axis_fov_deg <= 0.0f ) {
+            return 0.0f;
+        }
+        float pps_in = computeSuperPanoramaInnerPicsPerScreen(camera_angle_x_deg, camera_angle_y_deg);
+        float pps_out = computeSuperPanoramaOuterPicsPerScreen(camera_angle_x_deg, camera_angle_y_deg);
+        float step_in = axis_fov_deg / pps_in;
+        float step_out = axis_fov_deg / pps_out;
+
+        if( count == 2 ) {
+            float step = 0.5f * (step_in + step_out);
+            return (idx - 0.5f) * step;
+        }
+        if( count == 3 ) {
+            float step = 0.55f * step_in + 0.45f * step_out;
+            return (idx - 1) * step;
+        }
+        // count >= 4: outermost gaps [0] and [count-2] use step_out; interior gaps use step_in
+        int n_inner_gaps = count - 3;
+        float total_span = 2.0f * step_out + n_inner_gaps * step_in;
+        float pos = -0.5f * total_span;
+        int clamped_idx = Math.max(0, Math.min(count - 1, idx));
+        for(int g = 0; g < clamped_idx; g++) {
+            boolean is_outer_gap = (g == 0 || g == count - 2);
+            pos += is_outer_gap ? step_out : step_in;
+        }
+        return pos;
+    }
+
+    /** Total center-to-center angular span (degrees) across {@code count} dots on one Super Panorama axis. */
+    public static float computeSuperPanoramaAxisSpanDeg(
+            int count, float axis_fov_deg,
+            float camera_angle_x_deg, float camera_angle_y_deg) {
+        if( count <= 1 || axis_fov_deg <= 0.0f ) {
+            return 0.0f;
+        }
+        float first = computeSuperPanoramaAxisOffsetDeg(0, count, axis_fov_deg, camera_angle_x_deg, camera_angle_y_deg);
+        float last = computeSuperPanoramaAxisOffsetDeg(count - 1, count, axis_fov_deg, camera_angle_x_deg, camera_angle_y_deg);
+        return Math.max(0.0f, last - first);
+    }
+
+    /** Computes the target {@code [angle_x_deg, angle_y_deg]} for Super Panorama grid cell {@code (c, r)}
+     *  in a {@code cols x rows} portrait grid (top row {@code r = 0} has positive {@code angle_y_deg}).
+     *  For zoom < 3x on grids 3x3 up to 5x5:
+     *   - 4- and 5-dot axes space interior dots sparser and outer dots closer for extra edge/corner overlap.
+     *   - 3-column grids (3x3, 3x4, 3x5) additionally pull the top/bottom outer-row corner dots inward
+     *     in yaw so the 4 corners overlap more tightly than the middle row without shrinking the cropped rectangle.
+     */
+    public static float [] computeSuperPanoramaGridAnglesDeg(
+            int c, int r, int cols, int rows,
+            float camera_angle_x_deg, float camera_angle_y_deg) {
+        float horiz_fov_deg = Math.min(camera_angle_x_deg, camera_angle_y_deg);
+        float vert_fov_deg = Math.max(camera_angle_x_deg, camera_angle_y_deg);
+        float angle_x_deg = computeSuperPanoramaAxisOffsetDeg(c, cols, horiz_fov_deg, camera_angle_x_deg, camera_angle_y_deg);
+        float angle_y_deg = -computeSuperPanoramaAxisOffsetDeg(r, rows, vert_fov_deg, camera_angle_x_deg, camera_angle_y_deg);
+
+        // For 3-column multi-row grids (3x3, 3x4, 3x5) below 3x zoom, tighten outer-row corner yaw
+        // (equirectangular 1/cos(pitch) fan-out preserves full rectangular crop width while adding corner overlap).
+        if( cols == 3 && rows >= 3 && (r == 0 || r == rows - 1) ) {
+            float wide_t = computeSuperPanoramaWideFactor(camera_angle_x_deg, camera_angle_y_deg);
+            if( wide_t > 0.0f ) {
+                angle_x_deg *= (1.0f - 0.18f * wide_t);
+            }
+        }
+        return new float[]{ angle_x_deg, angle_y_deg };
     }
 
     public float getPanoramaMaxAnglePref() {
@@ -2322,7 +2435,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     public int getMaxPanoramaPics() {
         float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
         float target_angle_deg = getPanoramaMaxAnglePref();
-        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        float eff_pics_per_screen = computePanoramaPicsPerScreen(camera_angle_y);
+        float nominal_step_deg = camera_angle_y / eff_pics_per_screen;
         return Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
     }
 
@@ -2355,11 +2469,22 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             int portrait_h = Math.max(size.width, size.height);
             float camera_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
             float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
-            float pics_per_screen = computeSuperPanoramaPicsPerScreen(camera_angle_x, camera_angle_y);
-            int step_w = (int)(portrait_w / pics_per_screen);
-            int step_h = (int)(portrait_h / pics_per_screen);
-            int est_w = (cols - 1) * step_w + portrait_w;
-            int est_h = (rows - 1) * step_h + portrait_h;
+            float horiz_fov = Math.min(camera_angle_x, camera_angle_y);
+            float vert_fov = Math.max(camera_angle_x, camera_angle_y);
+            int est_w, est_h;
+            if( horiz_fov > 0.0f && vert_fov > 0.0f ) {
+                float span_x = computeSuperPanoramaAxisSpanDeg(cols, horiz_fov, camera_angle_x, camera_angle_y);
+                float span_y = computeSuperPanoramaAxisSpanDeg(rows, vert_fov, camera_angle_x, camera_angle_y);
+                est_w = Math.round(portrait_w * (1.0f + span_x / horiz_fov));
+                est_h = Math.round(portrait_h * (1.0f + span_y / vert_fov));
+            }
+            else {
+                float pics_per_screen = computeSuperPanoramaPicsPerScreen(camera_angle_x, camera_angle_y);
+                int step_w = (int)(portrait_w / pics_per_screen);
+                int step_h = (int)(portrait_h / pics_per_screen);
+                est_w = (cols - 1) * step_w + portrait_w;
+                est_h = (rows - 1) * step_h + portrait_h;
+            }
             long est_px = (long) est_w * (long) est_h;
             if( est_px > 150_000_000L ) {
                 double s = Math.sqrt(150_000_000.0 / est_px);
@@ -2372,9 +2497,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         int input_width = size.width;
         float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
         float target_angle_deg = getPanoramaMaxAnglePref();
-        float nominal_step_deg = camera_angle_y / panorama_pics_per_screen;
+        float eff_pics_per_screen = computePanoramaPicsPerScreen(camera_angle_y);
+        float nominal_step_deg = camera_angle_y / eff_pics_per_screen;
         int total_steps = Math.max(1, Math.round(target_angle_deg / nominal_step_deg));
-        int slice_width = (int)(input_width / panorama_pics_per_screen);
+        int slice_width = (int)(input_width / eff_pics_per_screen);
         int est_width = (total_steps - 1) * slice_width + input_width;
 
         return est_width > 16384;

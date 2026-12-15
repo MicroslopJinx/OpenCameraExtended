@@ -1515,11 +1515,11 @@ public class UnitTest {
         // Low memory flag enforces safe 36 MP floor (144 MB native)
         assertEquals(36_000_000L, net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 500L * MB, true, 72L * MB));
 
-        // Proportional angular padding: 3.5 deg at 3x tele, 5.0 deg at 1x wide & 0.6x ultrawide
+        // Proportional angular padding: 3.5 deg at 3x tele, 7.5 deg at 1x wide & 0.6x ultrawide
         double pad_3x = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaAngularPaddingRad(Math.toRadians(18.0), Math.toRadians(24.0));
         assertEquals(Math.toRadians(3.5), pad_3x, 1.0e-6);
         double pad_1x = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaAngularPaddingRad(Math.toRadians(54.0), Math.toRadians(68.0));
-        assertEquals(Math.toRadians(5.0), pad_1x, 1.0e-6);
+        assertEquals(Math.toRadians(7.5), pad_1x, 1.0e-6);
 
         // Sensor angular density preserves full rectilinear detail on wide/ultrawide instead of center-only f_cam
         double f_cam_1x = 3000.0 / (2.0 * Math.tan(Math.toRadians(54.0) / 2.0));
@@ -1707,15 +1707,69 @@ public class UnitTest {
         float pps_3x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(27.0f, 20.0f);
         assertEquals(2.2f, pps_3x, 1.0e-4f);
 
-        // 1x wide (~70x54 deg) increases pics/screen so vertical step stays <= 18.5 deg
+        // 1x wide (~70x54 deg) increases pics/screen so vertical step stays <= 14.0 deg
         float pps_1x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(70.0f, 54.0f);
-        assertTrue("1x should be spaced closer than 3x", pps_1x > 3.5f);
-        assertTrue("1x vertical step should be <= 18.5 deg", 70.0f / pps_1x <= 18.5f);
+        assertTrue("1x should be spaced closer than 3x", pps_1x > 4.5f);
+        assertTrue("1x vertical step should be <= 14.0 deg", 70.0f / pps_1x <= 14.0f);
 
-        // 0.6x ultrawide (~102x82 deg) spaces dots even closer so vertical step stays <= 18.5 deg
+        // 0.6x ultrawide (~102x82 deg) spaces outer dots even closer so outer step stays <= 13.5 deg
         float pps_06x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(102.0f, 82.0f);
-        assertTrue("0.6x should be spaced closer than 1x", pps_06x > pps_1x + 1.0f);
-        assertTrue("0.6x vertical step should be <= 18.5 deg", 102.0f / pps_06x <= 18.5f);
+        assertTrue("0.6x should be spaced closer than 1x", pps_06x > pps_1x + 1.5f);
+        assertTrue("0.6x outer vertical step should be <= 13.5 deg", 102.0f / pps_06x <= 13.5f);
+
+        // Non-uniform center-sparse / outer-dense Super Panorama grid spacing (3x3..5x5)
+        // 3x telephoto stays completely uniform on 3x3, 4x4, 5x5
+        float tele_5_0 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(0, 5, 20.0f, 27.0f, 20.0f);
+        float tele_5_1 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(1, 5, 20.0f, 27.0f, 20.0f);
+        float tele_5_2 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(2, 5, 20.0f, 27.0f, 20.0f);
+        assertEquals("3x tele 5x5 must stay uniform", tele_5_2 - tele_5_1, tele_5_1 - tele_5_0, 1.0e-4f);
+        float [] tele_3_corner = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(0, 0, 3, 3, 27.0f, 20.0f);
+        float [] tele_3_mid = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(0, 1, 3, 3, 27.0f, 20.0f);
+        assertEquals("3x tele 3x3 corner yaw must match middle row", tele_3_mid[0], tele_3_corner[0], 1.0e-4f);
+
+        // 1x wide & 0.6x ultrawide on 4x4 and 5x5: middle gaps are sparser, outer gaps have much tighter overlap
+        for(float [] lens : new float[][]{ {70.0f, 54.0f}, {102.0f, 82.0f} }) {
+            float ax = lens[0], ay = lens[1];
+            // 4x4 vertical axis: [outer, INNER, outer]
+            float p0 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(0, 4, ax, ax, ay);
+            float p1 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(1, 4, ax, ax, ay);
+            float p2 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(2, 4, ax, ax, ay);
+            float p3 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(3, 4, ax, ax, ay);
+            float outer_gap_4 = p1 - p0;
+            float inner_gap_4 = p2 - p1;
+            assertEquals("4x4 outer gaps must be symmetric", outer_gap_4, p3 - p2, 1.0e-4f);
+            assertTrue("4x4 outer step must be much tighter than sparse middle step", outer_gap_4 < inner_gap_4 * 0.60f);
+
+            // 5x5 vertical axis: [outer, INNER, INNER, outer] with exact 0 center and no pole overshoot
+            float q0 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(0, 5, ax, ax, ay);
+            float q1 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(1, 5, ax, ax, ay);
+            float q2 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(2, 5, ax, ax, ay);
+            float q3 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(3, 5, ax, ax, ay);
+            float q4 = MyApplicationInterface.computeSuperPanoramaAxisOffsetDeg(4, 5, ax, ax, ay);
+            assertEquals("5x5 center dot must be at 0 deg", 0.0f, q2, 1.0e-4f);
+            assertEquals("5x5 outer gaps must be symmetric", q1 - q0, q4 - q3, 1.0e-4f);
+            assertTrue("5x5 outer step must be much tighter than sparse middle step", (q1 - q0) < (q2 - q1) * 0.60f);
+            assertTrue("5x5 outer edge must stay below +-90 deg zenith/nadir", Math.abs(q0) + 0.5f * ax <= 90.5f);
+
+            // 3x3: center at (0,0), outer-row corner dots pulled inward in yaw for extra corner overlap
+            float [] g_center = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(1, 1, 3, 3, ax, ay);
+            assertEquals(0.0f, g_center[0], 1.0e-4f);
+            assertEquals(0.0f, g_center[1], 1.0e-4f);
+            float [] g_mid_left = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(0, 1, 3, 3, ax, ay);
+            float [] g_top_left = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(0, 0, 3, 3, ax, ay);
+            assertTrue("3x3 wide/ultrawide outer corner must overlap tighter than middle row",
+                    Math.abs(g_top_left[0]) < Math.abs(g_mid_left[0]) * 0.92f);
+        }
+
+        // Normal 1D Panorama: 3x stays at baseline 3.33333, 1x & 0.6x tighten so horizontal step <= 15.0 deg
+        float pano_3x = MyApplicationInterface.computePanoramaPicsPerScreen(20.0f);
+        assertEquals(3.33333f, pano_3x, 1.0e-4f);
+        float pano_1x = MyApplicationInterface.computePanoramaPicsPerScreen(54.0f);
+        assertTrue("1D pano 1x should space dots closer than 3x", pano_1x > 3.5f);
+        assertTrue("1D pano 1x horizontal step should be <= 15.0 deg", 54.0f / pano_1x <= 15.0f);
+        float pano_06x = MyApplicationInterface.computePanoramaPicsPerScreen(82.0f);
+        assertTrue("1D pano 0.6x should space dots closer than 1x", pano_06x > pano_1x + 1.5f);
+        assertTrue("1D pano 0.6x horizontal step should be <= 15.0 deg", 82.0f / pano_06x <= 15.0f);
     }
 
     @Test
@@ -1834,15 +1888,15 @@ public class UnitTest {
         final byte [] cb_buf = new byte[w * h];
         final byte [] cr_buf = new byte[w * h];
 
-        // Case 1: Shadow region with realistic random chroma noise (+-18 in R/B) + mild luma grain (+-5)
+        // Case 1: Shadow region with realistic random chroma noise (+-16 in R/B) + luma grain (+-10)
         java.util.Random rng = new java.util.Random(42L);
         for(int y = 0; y < h; y++) {
             for(int x = 0; x < w; x++) {
-                int ny = rng.nextInt(11) - 5;
+                int ny = rng.nextInt(21) - 10;
                 int nc = rng.nextInt(33) - 16;
-                int r = Math.max(0, Math.min(255, 55 + ny + nc));
-                int g = Math.max(0, Math.min(255, 55 + ny));
-                int b = Math.max(0, Math.min(255, 55 + ny - nc));
+                int r = Math.max(0, Math.min(255, 65 + ny + nc));
+                int g = Math.max(0, Math.min(255, 65 + ny));
+                int b = Math.max(0, Math.min(255, 65 + ny - nc));
                 src[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
                 y_buf[y * w + x] = (byte) ((77 * r + 150 * g + 29 * b + 128) >> 8);
                 cb_buf[y * w + x] = (byte) ((-43 * r - 85 * g + 128 * b) >> 8);
@@ -1853,6 +1907,8 @@ public class UnitTest {
 
         double in_chroma_err = 0.0;
         double out_chroma_err = 0.0;
+        double in_luma_err = 0.0;
+        double out_luma_err = 0.0;
         int n_inner = 0;
         for(int y = 4; y < h - 4; y++) {
             for(int x = 4; x < w - 4; x++) {
@@ -1860,13 +1916,21 @@ public class UnitTest {
                 int pout = dst[y * w + x];
                 in_chroma_err += Math.abs(((pin >>> 16) & 0xFF) - (pin & 0xFF));
                 out_chroma_err += Math.abs(((pout >>> 16) & 0xFF) - (pout & 0xFF));
+                int yin = (77 * ((pin >>> 16) & 0xFF) + 150 * ((pin >>> 8) & 0xFF) + 29 * (pin & 0xFF) + 128) >> 8;
+                int yout = (77 * ((pout >>> 16) & 0xFF) + 150 * ((pout >>> 8) & 0xFF) + 29 * (pout & 0xFF) + 128) >> 8;
+                in_luma_err += Math.abs(yin - 65);
+                out_luma_err += Math.abs(yout - 65);
                 n_inner++;
             }
         }
         in_chroma_err /= n_inner;
         out_chroma_err /= n_inner;
+        in_luma_err /= n_inner;
+        out_luma_err /= n_inner;
         assertTrue("Chroma noise should be strongly reduced (in=" + in_chroma_err + ", out=" + out_chroma_err + ")",
-                out_chroma_err < in_chroma_err * 0.45);
+                out_chroma_err < in_chroma_err * 0.35);
+        assertTrue("Luma grain should be strongly reduced (in=" + in_luma_err + ", out=" + out_luma_err + ")",
+                out_luma_err < in_luma_err * 0.55);
 
         // Case 2: Sharp black-to-white step edge must NOT be blurred across the edge
         for(int y = 0; y < h; y++) {
@@ -1895,6 +1959,100 @@ public class UnitTest {
     }
 
     @Test
+    public void testWideAngleBoundedAffineAlignment() {
+        // Synthetic wide-angle high-pitch stretch + mild shear + translation across 9 well-spread 2D anchors
+        final float uc_0 = 500.0f, vc_0 = 400.0f;
+        final float true_a = 1.045f, true_b = -0.025f, true_c = 0.018f, true_d = 0.985f;
+        final float true_tx = 6.5f, true_ty = -4.25f;
+        float [] anc_tx = new float[9];
+        float [] anc_ty = new float[9];
+        float [] anc_cx = new float[9];
+        float [] anc_cy = new float[9];
+        float [] anc_w = new float[9];
+        boolean [] inliers = new boolean[9];
+        int idx = 0;
+        for(int gy = -1; gy <= 1; gy++) {
+            for(int gx = -1; gx <= 1; gx++) {
+                float kx = gx * 180.0f;
+                float ky = gy * 150.0f;
+                anc_tx[idx] = uc_0 + kx;
+                anc_ty[idx] = vc_0 + ky;
+                anc_cx[idx] = uc_0 + (true_a * kx + true_b * ky + true_tx);
+                anc_cy[idx] = vc_0 + (true_c * kx + true_d * ky + true_ty);
+                anc_w[idx] = 1.0f;
+                inliers[idx] = true;
+                idx++;
+            }
+        }
+        float [] out6 = new float[6];
+        boolean ok = net.sourceforge.opencamera.PanoramaProcessor.fitBoundedAffine2D(
+                anc_tx, anc_ty, anc_cx, anc_cy, anc_w, inliers, 9,
+                uc_0, vc_0,
+                1.0f, 0.0f, 0.0f, 1.0f, true_tx, true_ty,
+                64.0f, 0.10f, 0.10f, (float) Math.toRadians(7.5),
+                out6);
+        assertTrue("Valid wide-angle stretch + shear should be accepted by bounded affine solver", ok);
+        assertEquals(true_a, out6[0], 1.0e-4f);
+        assertEquals(true_b, out6[1], 1.0e-4f);
+        assertEquals(true_c, out6[2], 1.0e-4f);
+        assertEquals(true_d, out6[3], 1.0e-4f);
+        assertEquals(true_tx, out6[4], 1.0e-3f);
+        assertEquals(true_ty, out6[5], 1.0e-3f);
+
+        // Collinear anchors (all along y = vc_0) must be rejected to prevent unconstrained shear
+        for(int k = 0; k < 9; k++) {
+            anc_ty[k] = vc_0;
+            anc_cy[k] = vc_0;
+        }
+        boolean collinear_ok = net.sourceforge.opencamera.PanoramaProcessor.fitBoundedAffine2D(
+                anc_tx, anc_ty, anc_cx, anc_cy, anc_w, inliers, 9,
+                uc_0, vc_0,
+                1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                64.0f, 0.10f, 0.10f, (float) Math.toRadians(7.5),
+                out6);
+        assertFalse("Collinear anchors must be rejected by bounded affine solver", collinear_ok);
+
+        // Excessive scale deviation (1.25x > 1.10x bound) must be rejected
+        idx = 0;
+        for(int gy = -1; gy <= 1; gy++) {
+            for(int gx = -1; gx <= 1; gx++) {
+                float kx = gx * 180.0f;
+                float ky = gy * 150.0f;
+                anc_tx[idx] = uc_0 + kx;
+                anc_ty[idx] = vc_0 + ky;
+                anc_cx[idx] = uc_0 + 1.25f * kx;
+                anc_cy[idx] = vc_0 + 1.25f * ky;
+                idx++;
+            }
+        }
+        boolean extreme_ok = net.sourceforge.opencamera.PanoramaProcessor.fitBoundedAffine2D(
+                anc_tx, anc_ty, anc_cx, anc_cy, anc_w, inliers, 9,
+                uc_0, vc_0,
+                1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                64.0f, 0.10f, 0.10f, (float) Math.toRadians(7.5),
+                out6);
+        assertFalse("Excessive scale warp must be rejected by bounded affine solver", extreme_ok);
+    }
+
+    @Test
+    public void testPinholeArtifactRepair() {
+        // Pinhole repair fixes isolated dead-black speck but leaves genuine dark shadow block untouched
+        final int pw = 24, ph = 24;
+        int [] buf = new int[pw * ph];
+        int bright = 0xFF000000 | (180 << 16) | (180 << 8) | 180;
+        java.util.Arrays.fill(buf, bright);
+        buf[10 * pw + 10] = 0xFF000000; // isolated pinhole
+        for(int y = 15; y <= 20; y++) {
+            for(int x = 15; x <= 20; x++) {
+                buf[y * pw + x] = 0xFF000000; // genuine contiguous dark shadow
+            }
+        }
+        net.sourceforge.opencamera.PanoramaProcessor.repairPinholeArtifactsStrip(buf, pw, ph, 0, ph);
+        assertEquals("Isolated pinhole must be inpainted to surrounding brightness", bright, buf[10 * pw + 10]);
+        assertEquals("Contiguous dark shadow center must stay untouched", 0xFF000000, buf[17 * pw + 17]);
+    }
+
+    @Test
     public void test1DPanoramaCenterOutwardOrder() {
         int [] order = net.sourceforge.opencamera.PanoramaProcessor.buildCenterOutwardTileOrder(7, 1, 7);
         assertEquals(7, order.length);
@@ -1907,6 +2065,139 @@ public class UnitTest {
             boolean has_adjacent = (idx > 0 && placed[idx - 1]) || (idx + 1 < 7 && placed[idx + 1]);
             assertTrue("Tile " + idx + " must be adjacent to an already-placed tile", has_adjacent);
             placed[idx] = true;
+        }
+    }
+
+    @Test
+    public void testAnisotropicElasticMeshBeamsAndOutliers() {
+        final int N = 17;
+        final int TOT = N * N;
+        float [] obs_x = new float[TOT];
+        float [] obs_y = new float[TOT];
+        float [] obs_w2d = new float[TOT];
+        float [] obs_nx = new float[TOT];
+        float [] obs_ny = new float[TOT];
+        float [] obs_nd = new float[TOT];
+        float [] obs_w1d = new float[TOT];
+        float [] out_dx = new float[TOT];
+        float [] out_dy = new float[TOT];
+
+        // Case A: Diagonal wooden ceiling beam shifted +28 px perpendicular to the beam (1D normal-flow only!)
+        final float inv_s2 = 0.70710678f;
+        for(int k = 4; k <= 11; k++) {
+            int idx = k * N + k;
+            obs_nx[idx] = inv_s2;
+            obs_ny[idx] = inv_s2;
+            obs_nd[idx] = 28.0f;
+            obs_w1d[idx] = 2.0f;
+        }
+        boolean ok_beam = net.sourceforge.opencamera.PanoramaProcessor.solveAnisotropicElasticMesh(
+                N, obs_x, obs_y, obs_w2d, obs_nx, obs_ny, obs_nd, obs_w1d,
+                160.0f, 160.0f, 48.0f, 0.22f, 0.005f, out_dx, out_dy);
+        assertTrue("1D normal-flow beam solve must succeed", ok_beam);
+        for(int k = 5; k <= 10; k++) {
+            int idx = k * N + k;
+            float proj = inv_s2 * out_dx[idx] + inv_s2 * out_dy[idx];
+            assertTrue("Beam node " + k + " perpendicular shift should snap near +28 px, got " + proj,
+                    Math.abs(proj - 28.0f) < 2.0f);
+        }
+
+        // Case B: Consistent +12 px painting cluster + isolated +42 px moving-person outlier (IRLS rejection)
+        java.util.Arrays.fill(obs_w1d, 0.0f);
+        for(int my = 3; my <= 13; my++) {
+            for(int mx = 3; mx <= 13; mx++) {
+                int idx = my * N + mx;
+                obs_x[idx] = 0.0f;
+                obs_y[idx] = 0.0f;
+                obs_w2d[idx] = 1.5f;
+            }
+        }
+        // Painting cluster (4x4 nodes shifted +12 px in X)
+        for(int my = 4; my <= 7; my++) {
+            for(int mx = 4; mx <= 7; mx++) {
+                int idx = my * N + mx;
+                obs_x[idx] = 12.0f;
+                obs_y[idx] = -2.0f;
+                obs_w2d[idx] = 2.2f;
+            }
+        }
+        // Isolated single-node moving person outlier (+42 px in the middle of 0 px wall!)
+        int outlier_idx = 11 * N + 11;
+        obs_x[outlier_idx] = 42.0f;
+        obs_y[outlier_idx] = 0.0f;
+        obs_w2d[outlier_idx] = 1.5f;
+
+        boolean ok_irls = net.sourceforge.opencamera.PanoramaProcessor.solveAnisotropicElasticMesh(
+                N, obs_x, obs_y, obs_w2d, obs_nx, obs_ny, obs_nd, obs_w1d,
+                160.0f, 160.0f, 48.0f, 0.30f, 0.03f, out_dx, out_dy);
+        assertTrue("2D painting + IRLS outlier solve must succeed", ok_irls);
+        int paint_center = 5 * N + 5;
+        assertTrue("Painting center must align near +12 px, got " + out_dx[paint_center],
+                Math.abs(out_dx[paint_center] - 12.0f) < 2.0f);
+        assertTrue("Isolated moving-person outlier (+42 px) must be strongly damped by IRLS, got " + out_dx[outlier_idx],
+                out_dx[outlier_idx] < 10.0f);
+
+        // Case C: Jacobian fold-over guard on opposing extreme warps with small cell_w = 20 px
+        java.util.Arrays.fill(obs_w2d, 0.0f);
+        obs_x[8 * N + 7] = -45.0f; obs_w2d[8 * N + 7] = 5.0f;
+        obs_x[8 * N + 8] = 45.0f;  obs_w2d[8 * N + 8] = 5.0f;
+        boolean ok_fold = net.sourceforge.opencamera.PanoramaProcessor.solveAnisotropicElasticMesh(
+                N, obs_x, obs_y, obs_w2d, obs_nx, obs_ny, obs_nd, obs_w1d,
+                20.0f, 20.0f, 48.0f, 0.25f, 0.03f, out_dx, out_dy);
+        assertTrue(ok_fold);
+        float max_allowed = 0.42f * 20.0f + 0.05f;
+        for(int my = 0; my < N; my++) {
+            for(int mx = 0; mx < N - 1; mx++) {
+                float grad = Math.abs(out_dx[my * N + mx + 1] - out_dx[my * N + mx]);
+                assertTrue("Adjacent mesh gradient must never exceed Jacobian fold-over bound: " + grad, grad <= max_allowed);
+            }
+        }
+    }
+
+    @Test
+    public void testGraphCutSeamRoutesAroundObstacle() {
+        final int sw = 40, sh = 30;
+        final float seam_ds = 10.0f;
+        byte [] state = new byte[sw * sh];
+        float [] cost = new float[sw * sh];
+        float [] geo = new float[sw * sh];
+        float [] sdf = new float[sw * sh];
+
+        for(int y = 0; y < sh; y++) {
+            for(int x = 0; x < sw; x++) {
+                int u = y * sw + x;
+                if( x < 6 ) {
+                    state[u] = 1; // hard CANVAS (left)
+                }
+                else if( x >= sw - 6 ) {
+                    state[u] = 2; // hard TILE (right)
+                }
+                else {
+                    state[u] = 3; // routable overlap corridor
+                    geo[u] = ((x - 19.5f) / 14.0f) * 6.0f;
+                    // Place a high-mismatch obstacle (moving person / misaligned beam) across the center
+                    boolean in_obstacle = (x >= 16 && x <= 23 && y >= 10 && y <= 19);
+                    cost[u] = in_obstacle ? 1500.0f : 5.0f;
+                }
+            }
+        }
+
+        boolean ok = net.sourceforge.opencamera.PanoramaProcessor.computeGraphCutSeamSdf(
+                sw, sh, seam_ds, state, cost, geo, sdf);
+        assertTrue("Graph-cut seam solver must succeed", ok);
+
+        // Hard boundaries must preserve exact ownership signs
+        assertTrue("Hard left canvas boundary must be negative", sdf[15 * sw + 1] < -10.0f);
+        assertTrue("Hard right tile boundary must be positive", sdf[15 * sw + (sw - 2)] > 10.0f);
+
+        // Every interior pixel of the high-cost obstacle must have the SAME sign (seam routes AROUND it, never cuts through it!)
+        boolean obstacle_positive = sdf[14 * sw + 19] > 0.0f;
+        for(int y = 11; y <= 18; y++) {
+            for(int x = 17; x <= 22; x++) {
+                boolean p_pos = sdf[y * sw + x] > 0.0f;
+                assertEquals("Graph-cut seam must NOT slice through high-mismatch obstacle at (" + x + "," + y + ")",
+                        obstacle_positive, p_pos);
+            }
         }
     }
 }

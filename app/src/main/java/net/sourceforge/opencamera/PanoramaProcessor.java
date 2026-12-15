@@ -2954,12 +2954,12 @@ public class PanoramaProcessor {
     }
 
     /** Computes proportional spherical angular padding (in radians) around tile bounds.
-     *  Tighter on telephoto (3.5 deg) than wide/ultrawide (5.0 deg) so center-outward drift has ample
-     *  margin without wasting 35-50% of the canvas pixel budget on blank border that gets cropped away.
+     *  Tighter on telephoto (3.5 deg) and wider on 1x/0.6x wide/ultrawide (up to 7.5 deg) so center-outward
+     *  drift and wide-angle corner curvature never clip outer tiles against the canvas border.
      */
     public static double computeSuperPanoramaAngularPaddingRad(double fov_x_rad, double fov_y_rad) {
         double short_fov = Math.min(fov_x_rad, fov_y_rad);
-        return Math.max(Math.toRadians(3.5), Math.min(Math.toRadians(5.0), 0.16 * short_fov));
+        return Math.max(Math.toRadians(3.5), Math.min(Math.toRadians(7.5), 0.16 * short_fov));
     }
 
     /** Computes the true angular sensor pixel density (pixels/radian) for an equirectangular canvas.
@@ -3331,6 +3331,410 @@ public class PanoramaProcessor {
         double lncc = (sum_tc - (double) sum_tl * sum_cl * inv_cnt) / Math.sqrt(var_t * var_c);
         double gncc = sum_gdot / Math.sqrt((double) sum_tg2 * (double) sum_cg2);
         return (float) (0.60 * gncc + 0.40 * lncc);
+    }
+
+    /** Bilinear sub-cell Signed-Gradient + Luminance ZNCC for arbitrary-angle 1D normal-flow edge matching
+     *  (aligns diagonal wooden ceiling beams, painting frames, and wall moldings without staircase jitter).
+     */
+    private static float evaluatePatchZnccBilinear(
+            short [] t_lum, short [] t_gx, short [] t_gy, int tw, int kx, int ky,
+            short [] c_lum, short [] c_gx, short [] c_gy, byte [] c_imask, int cw, int ch,
+            float cx_f, float cy_f, int patch_r) {
+        int ix0 = (int) Math.floor(cx_f);
+        int iy0 = (int) Math.floor(cy_f);
+        if( ix0 - patch_r < 1 || ix0 + patch_r + 1 >= cw - 1 ||
+            iy0 - patch_r < 1 || iy0 + patch_r + 1 >= ch - 1 ) {
+            return -1.0f;
+        }
+        float fx = cx_f - ix0;
+        float fy = cy_f - iy0;
+        float w00 = (1.0f - fx) * (1.0f - fy);
+        float w10 = fx * (1.0f - fy);
+        float w01 = (1.0f - fx) * fy;
+        float w11 = fx * fy;
+
+        double sum_tl = 0.0, sum_cl = 0.0;
+        double sum_t2 = 0.0, sum_c2 = 0.0, sum_tc = 0.0;
+        double sum_tg2 = 0.0, sum_cg2 = 0.0, sum_gdot = 0.0;
+        int cnt = 0;
+
+        for(int py_p = -patch_r; py_p <= patch_r; py_p++) {
+            int tro = (ky + py_p) * tw + kx;
+            int cro0 = (iy0 + py_p) * cw + ix0;
+            int cro1 = cro0 + cw;
+            for(int px_p = -patch_r; px_p <= patch_r; px_p++) {
+                int c00 = cro0 + px_p;
+                if( c_imask[c00] == 0 || c_imask[c00 + 1] == 0 ||
+                    c_imask[cro1 + px_p] == 0 || c_imask[cro1 + px_p + 1] == 0 ) {
+                    return -1.0f;
+                }
+                int ti = tro + px_p;
+                int c10 = c00 + 1;
+                int c01 = cro1 + px_p;
+                int c11 = c01 + 1;
+
+                double tl = t_lum[ti];
+                double cl = w00 * c_lum[c00] + w10 * c_lum[c10] + w01 * c_lum[c01] + w11 * c_lum[c11];
+                sum_tl += tl;
+                sum_cl += cl;
+                sum_t2 += tl * tl;
+                sum_c2 += cl * cl;
+                sum_tc += tl * cl;
+
+                double tgx = t_gx[ti], tgy = t_gy[ti];
+                double cgx = w00 * c_gx[c00] + w10 * c_gx[c10] + w01 * c_gx[c01] + w11 * c_gx[c11];
+                double cgy = w00 * c_gy[c00] + w10 * c_gy[c10] + w01 * c_gy[c01] + w11 * c_gy[c11];
+                sum_tg2 += tgx * tgx + tgy * tgy;
+                sum_cg2 += cgx * cgx + cgy * cgy;
+                sum_gdot += tgx * cgx + tgy * cgy;
+                cnt++;
+            }
+        }
+        if( cnt <= 0 ) {
+            return -1.0f;
+        }
+        double inv_cnt = 1.0 / cnt;
+        double var_t = sum_t2 - sum_tl * sum_tl * inv_cnt;
+        double var_c = sum_c2 - sum_cl * sum_cl * inv_cnt;
+        if( var_t <= 16.0 * cnt || var_c <= 16.0 * cnt || sum_tg2 <= 36.0 * cnt || sum_cg2 <= 36.0 * cnt ) {
+            return -1.0f;
+        }
+        double lncc = (sum_tc - sum_tl * sum_cl * inv_cnt) / Math.sqrt(var_t * var_c);
+        double gncc = sum_gdot / Math.sqrt(sum_tg2 * sum_cg2);
+        return (float) (0.60 * gncc + 0.40 * lncc);
+    }
+
+    /** Matches a pre-sampled (PW x PW) post-warp tile patch against the canvas around (gx, gy)
+     *  using a 2x2 structure tensor to classify either:
+     *    - 2D corner/texture (returns 2): out[0]=dx_px, out[1]=dy_px, out[2]=score
+     *    - 1D straight edge / ceiling beam / painting side (returns 1): out[0]=nx_c, out[1]=ny_c, out[2]=d_px, out[3]=score
+     *    - flat / ambiguous / out-of-overlap (returns 0)
+     *  Uses true separated local-maxima gating (sep >= PR) so wide 30-60px wooden beams never
+     *  self-reject against their own broad ZNCC main lobe.
+     */
+    private static int matchLocalStructurePatch(
+            short [] tp_lum, short [] tp_gx, short [] tp_gy, int PR, int P_PAD, int PW,
+            IntBuffer [] accum_slabs, int rows_per_slab, int panorama_width,
+            int gx, int gy, int ds_local, int local_r,
+            short [] cw_lum, short [] cw_gx, short [] cw_gy, byte [] cw_mask, byte [] cw_imask,
+            int [] row_scratch, float [] norm_scores,
+            float [] out) {
+        // 1. Tile patch Sobel gradients + 2x2 structure tensor on interior [-PR..PR]
+        double sxx = 0.0, syy = 0.0, sxy = 0.0;
+        for(int py_p = -PR; py_p <= PR; py_p++) {
+            int y = py_p + P_PAD;
+            int r0 = (y - 1) * PW, r1 = y * PW, r2 = (y + 1) * PW;
+            for(int px_p = -PR; px_p <= PR; px_p++) {
+                int x = px_p + P_PAD;
+                int gxv = (tp_lum[r0 + x + 1] + 2 * tp_lum[r1 + x + 1] + tp_lum[r2 + x + 1])
+                        - (tp_lum[r0 + x - 1] + 2 * tp_lum[r1 + x - 1] + tp_lum[r2 + x - 1]);
+                int gyv = (tp_lum[r2 + x - 1] + 2 * tp_lum[r2 + x] + tp_lum[r2 + x + 1])
+                        - (tp_lum[r0 + x - 1] + 2 * tp_lum[r0 + x] + tp_lum[r0 + x + 1]);
+                tp_gx[r1 + x] = (short) gxv;
+                tp_gy[r1 + x] = (short) gyv;
+                sxx += (double) gxv * gxv;
+                syy += (double) gyv * gyv;
+                sxy += (double) gxv * gyv;
+            }
+        }
+        int n_cells_p = (2 * PR + 1) * (2 * PR + 1);
+        double trace = sxx + syy;
+        if( trace < 100.0 * n_cells_p ) {
+            return 0;
+        }
+        double diff_s = sxx - syy;
+        double disc = Math.sqrt(diff_s * diff_s + 4.0 * sxy * sxy);
+        double lam1 = 0.5 * (trace + disc);
+        double lam2 = 0.5 * (trace - disc);
+        boolean is_2d_corner = (lam1 > 100.0 * n_cells_p && lam2 > 0.14 * lam1);
+        boolean is_1d_edge = (!is_2d_corner && lam1 > 140.0 * n_cells_p);
+        if( !is_2d_corner && !is_1d_edge ) {
+            return 0;
+        }
+
+        // 2. Bulk-fetch (WW x WW) canvas window around (gx, gy) with stride ds_local
+        int WR = local_r + P_PAD;
+        int WW = 2 * WR + 1;
+        int x_start = gx - WR * ds_local;
+        int span_x = (WW - 1) * ds_local + 1;
+        int valid_cnt = 0;
+        for(int wy = 0; wy < WW; wy++) {
+            int cy_c = gy + (wy - WR) * ds_local;
+            IntBuffer slab = accum_slabs[cy_c / rows_per_slab].duplicate();
+            slab.position((cy_c % rows_per_slab) * panorama_width + x_start);
+            slab.get(row_scratch, 0, span_x);
+            int ro = wy * WW;
+            for(int wx = 0; wx < WW; wx++) {
+                int px = row_scratch[wx * ds_local];
+                if( (px >>> 24) > 0 ) {
+                    int r = (px >>> 16) & 0xFF;
+                    int g = (px >>> 8) & 0xFF;
+                    int b = px & 0xFF;
+                    cw_lum[ro + wx] = (short) ((77 * r + 150 * g + 29 * b) >> 8);
+                    cw_mask[ro + wx] = 1;
+                    valid_cnt++;
+                }
+                else {
+                    cw_lum[ro + wx] = 0;
+                    cw_mask[ro + wx] = 0;
+                }
+                cw_imask[ro + wx] = 0;
+            }
+        }
+        if( valid_cnt < n_cells_p ) {
+            return 0;
+        }
+
+        for(int wy = 1; wy < WW - 1; wy++) {
+            int r0 = (wy - 1) * WW, r1 = wy * WW, r2 = (wy + 1) * WW;
+            for(int wx = 1; wx < WW - 1; wx++) {
+                if( cw_mask[r0 + wx - 1] != 0 && cw_mask[r0 + wx] != 0 && cw_mask[r0 + wx + 1] != 0 &&
+                    cw_mask[r1 + wx - 1] != 0 && cw_mask[r1 + wx] != 0 && cw_mask[r1 + wx + 1] != 0 &&
+                    cw_mask[r2 + wx - 1] != 0 && cw_mask[r2 + wx] != 0 && cw_mask[r2 + wx + 1] != 0 ) {
+                    int gxv = (cw_lum[r0 + wx + 1] + 2 * cw_lum[r1 + wx + 1] + cw_lum[r2 + wx + 1])
+                            - (cw_lum[r0 + wx - 1] + 2 * cw_lum[r1 + wx - 1] + cw_lum[r2 + wx - 1]);
+                    int gyv = (cw_lum[r2 + wx - 1] + 2 * cw_lum[r2 + wx] + cw_lum[r2 + wx + 1])
+                            - (cw_lum[r0 + wx - 1] + 2 * cw_lum[r0 + wx] + cw_lum[r0 + wx + 1]);
+                    cw_gx[r1 + wx] = (short) gxv;
+                    cw_gy[r1 + wx] = (short) gyv;
+                    cw_imask[r1 + wx] = 1;
+                }
+            }
+        }
+
+        // 3A. 2D corner/texture matching (coarse step-2 -> true separated local-max peak gate -> fine step-1 + parabolic)
+        if( is_2d_corner ) {
+            // O(1) 2D prefix sum over cw_imask to guarantee 100% valid canvas patches before ZNCC
+            int PWW = WW + 1;
+            int [] imask_ps = new int[PWW * PWW];
+            for(int wy = 0; wy < WW; wy++) {
+                int r_src = wy * WW;
+                int r_prev = wy * PWW;
+                int r_cur = (wy + 1) * PWW;
+                int row_acc = 0;
+                for(int wx = 0; wx < WW; wx++) {
+                    row_acc += cw_imask[r_src + wx];
+                    imask_ps[r_cur + wx + 1] = imask_ps[r_prev + wx + 1] + row_acc;
+                }
+            }
+
+            int c_min = -(local_r & ~1);
+            int c_max = (local_r & ~1);
+            int cw_c = ((c_max - c_min) >> 1) + 1;
+            float [] c_scores = new float[cw_c * cw_c];
+            float best_pen = -2.0f;
+            float best_raw = -2.0f;
+            int best_dx = 0, best_dy = 0;
+            int best_ix = -1, best_iy = -1;
+
+            for(int iy = 0; iy < cw_c; iy++) {
+                int dy = c_min + (iy << 1);
+                int cy = WR + dy;
+                int y0 = cy - PR, y1 = cy + PR + 1;
+                int r_y0 = y0 * PWW, r_y1 = y1 * PWW;
+                int cro = iy * cw_c;
+                for(int ix = 0; ix < cw_c; ix++) {
+                    int dx = c_min + (ix << 1);
+                    int cx = WR + dx;
+                    int x0 = cx - PR, x1 = cx + PR + 1;
+                    int v_cnt = imask_ps[r_y1 + x1] - imask_ps[r_y0 + x1] - imask_ps[r_y1 + x0] + imask_ps[r_y0 + x0];
+                    float sc = (v_cnt == n_cells_p)
+                            ? evaluatePatchZncc(
+                                    tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                                    cw_lum, cw_gx, cw_gy, WW, cx, cy, PR, 2)
+                            : -1.0f;
+                    c_scores[cro + ix] = sc;
+                    if( sc > -0.5f ) {
+                        float pen = sc - 0.00006f * (dx * dx + dy * dy);
+                        if( pen > best_pen ) {
+                            best_pen = pen;
+                            best_raw = sc;
+                            best_dx = dx;
+                            best_dy = dy;
+                            best_ix = ix;
+                            best_iy = iy;
+                        }
+                    }
+                }
+            }
+            if( best_ix < 0 || best_raw < 0.48f ) {
+                return 0;
+            }
+
+            // Find strongest TRUE separated 2D local maximum (at least PR cells away so wide corners don't self-reject)
+            float second_sc = -2.0f;
+            float min_sep2 = (float) (PR * PR);
+            for(int iy = 0; iy < cw_c; iy++) {
+                int dy = c_min + (iy << 1);
+                int cro = iy * cw_c;
+                for(int ix = 0; ix < cw_c; ix++) {
+                    float sc = c_scores[cro + ix];
+                    if( sc <= second_sc || sc < 0.35f ) continue;
+                    int dx = c_min + (ix << 1);
+                    float d2 = (dx - best_dx) * (dx - best_dx) + (dy - best_dy) * (dy - best_dy);
+                    if( d2 < min_sep2 ) continue;
+                    boolean is_local_max = true;
+                    for(int ny = Math.max(0, iy - 1); ny <= Math.min(cw_c - 1, iy + 1) && is_local_max; ny++) {
+                        int nro = ny * cw_c;
+                        for(int nx = Math.max(0, ix - 1); nx <= Math.min(cw_c - 1, ix + 1); nx++) {
+                            if( nx == ix && ny == iy ) continue;
+                            if( c_scores[nro + nx] > sc ) {
+                                is_local_max = false;
+                                break;
+                            }
+                        }
+                    }
+                    if( is_local_max ) {
+                        second_sc = sc;
+                    }
+                }
+            }
+
+            // Fine step-1 refinement in [-2..+2] around best coarse peak
+            float ref_sc = -2.0f;
+            float ref_pen = -2.0f;
+            int ref_dx = best_dx, ref_dy = best_dy;
+            int dx0 = Math.max(-local_r, best_dx - 2), dx1 = Math.min(local_r, best_dx + 2);
+            int dy0 = Math.max(-local_r, best_dy - 2), dy1 = Math.min(local_r, best_dy + 2);
+            for(int dy = dy0; dy <= dy1; dy++) {
+                int cy = WR + dy;
+                int r_y0 = (cy - PR) * PWW, r_y1 = (cy + PR + 1) * PWW;
+                for(int dx = dx0; dx <= dx1; dx++) {
+                    int cx = WR + dx;
+                    int x0 = cx - PR, x1 = cx + PR + 1;
+                    int v_cnt = imask_ps[r_y1 + x1] - imask_ps[r_y0 + x1] - imask_ps[r_y1 + x0] + imask_ps[r_y0 + x0];
+                    if( v_cnt != n_cells_p ) continue;
+                    float sc = evaluatePatchZncc(
+                            tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                            cw_lum, cw_gx, cw_gy, WW, cx, cy, PR, 1);
+                    if( sc > -0.5f ) {
+                        float pen = sc - 0.00006f * (dx * dx + dy * dy);
+                        if( pen > ref_pen ) {
+                            ref_pen = pen;
+                            ref_sc = sc;
+                            ref_dx = dx;
+                            ref_dy = dy;
+                        }
+                    }
+                }
+            }
+            if( ref_sc < 0.54f || (second_sc > -0.5f && (ref_sc - second_sc) < 0.05f) ) {
+                return 0;
+            }
+
+            float sub_x = 0.0f, sub_y = 0.0f;
+            if( ref_dx > -local_r && ref_dx < local_r ) {
+                int cy = WR + ref_dy;
+                int r_y0 = (cy - PR) * PWW, r_y1 = (cy + PR + 1) * PWW;
+                int cxl = WR + ref_dx - 1, cxr = WR + ref_dx + 1;
+                int vl = imask_ps[r_y1 + cxl + PR + 1] - imask_ps[r_y0 + cxl + PR + 1] - imask_ps[r_y1 + cxl - PR] + imask_ps[r_y0 + cxl - PR];
+                int vr = imask_ps[r_y1 + cxr + PR + 1] - imask_ps[r_y0 + cxr + PR + 1] - imask_ps[r_y1 + cxr - PR] + imask_ps[r_y0 + cxr - PR];
+                float sl = (vl == n_cells_p) ? evaluatePatchZncc(tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                        cw_lum, cw_gx, cw_gy, WW, cxl, cy, PR, 1) : -1.0f;
+                float sr = (vr == n_cells_p) ? evaluatePatchZncc(tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                        cw_lum, cw_gx, cw_gy, WW, cxr, cy, PR, 1) : -1.0f;
+                if( sl > -0.5f && sr > -0.5f ) {
+                    float denom = sl - 2.0f * ref_sc + sr;
+                    if( denom < -1.0e-4f ) {
+                        sub_x = Math.max(-0.5f, Math.min(0.5f, 0.5f * (sl - sr) / denom));
+                    }
+                }
+            }
+            if( ref_dy > -local_r && ref_dy < local_r ) {
+                int cx = WR + ref_dx;
+                int x0 = cx - PR, x1 = cx + PR + 1;
+                int cyu = WR + ref_dy - 1, cyd = WR + ref_dy + 1;
+                int vu = imask_ps[(cyu + PR + 1) * PWW + x1] - imask_ps[(cyu - PR) * PWW + x1] - imask_ps[(cyu + PR + 1) * PWW + x0] + imask_ps[(cyu - PR) * PWW + x0];
+                int vd = imask_ps[(cyd + PR + 1) * PWW + x1] - imask_ps[(cyd - PR) * PWW + x1] - imask_ps[(cyd + PR + 1) * PWW + x0] + imask_ps[(cyd - PR) * PWW + x0];
+                float su = (vu == n_cells_p) ? evaluatePatchZncc(tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                        cw_lum, cw_gx, cw_gy, WW, cx, cyu, PR, 1) : -1.0f;
+                float sd = (vd == n_cells_p) ? evaluatePatchZncc(tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                        cw_lum, cw_gx, cw_gy, WW, cx, cyd, PR, 1) : -1.0f;
+                if( su > -0.5f && sd > -0.5f ) {
+                    float denom = su - 2.0f * ref_sc + sd;
+                    if( denom < -1.0e-4f ) {
+                        sub_y = Math.max(-0.5f, Math.min(0.5f, 0.5f * (su - sd) / denom));
+                    }
+                }
+            }
+            out[0] = (ref_dx + sub_x) * ds_local;
+            out[1] = (ref_dy + sub_y) * ds_local;
+            out[2] = ref_sc;
+            return 2;
+        }
+
+        // 3B. 1D straight edge / beam normal-flow matching strictly perpendicular to the edge
+        double ang = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+        float nx_c = (float) Math.cos(ang);
+        float ny_c = (float) Math.sin(ang);
+        int n_len = 2 * local_r + 1;
+        float p1_pen = -2.0f;
+        float p1_sc = -2.0f;
+        int p1_k = 0;
+        boolean found_p1 = false;
+
+        for(int k = -local_r; k <= local_r; k++) {
+            float sc = evaluatePatchZnccBilinear(
+                    tp_lum, tp_gx, tp_gy, PW, P_PAD, P_PAD,
+                    cw_lum, cw_gx, cw_gy, cw_imask, WW, WW,
+                    WR + k * nx_c, WR + k * ny_c, PR);
+            norm_scores[k + local_r] = sc;
+            if( sc > -0.5f ) {
+                float pen = sc - 0.00006f * (k * k);
+                if( pen > p1_pen ) {
+                    p1_pen = pen;
+                    p1_sc = sc;
+                    p1_k = k;
+                    found_p1 = true;
+                }
+            }
+        }
+        if( !found_p1 || p1_sc < 0.58f ) {
+            return 0;
+        }
+
+        // Only reject against a TRUE separated 1D local maximum (|k - p1_k| >= PR), never the beam's own broad shoulder!
+        float p2_sc = -2.0f;
+        for(int i = 0; i < n_len; i++) {
+            int k = i - local_r;
+            if( Math.abs(k - p1_k) < PR ) continue;
+            float sc = norm_scores[i];
+            if( sc <= p2_sc || sc < 0.40f ) continue;
+            boolean is_local_max;
+            if( i == 0 ) {
+                is_local_max = (n_len > 1 && norm_scores[1] > -0.5f && sc > norm_scores[1] + 0.005f);
+            }
+            else if( i == n_len - 1 ) {
+                is_local_max = (n_len > 1 && norm_scores[i - 1] > -0.5f && sc > norm_scores[i - 1] + 0.005f);
+            }
+            else {
+                is_local_max = (sc >= norm_scores[i - 1] && sc >= norm_scores[i + 1]);
+            }
+            if( is_local_max ) {
+                p2_sc = sc;
+            }
+        }
+        if( p2_sc > -0.5f && (p1_sc - p2_sc) < 0.05f ) {
+            return 0;
+        }
+
+        float sub_k = 0.0f;
+        int p1_i = p1_k + local_r;
+        if( p1_i > 0 && p1_i < n_len - 1 ) {
+            float sl = norm_scores[p1_i - 1];
+            float sr = norm_scores[p1_i + 1];
+            if( sl > -0.5f && sr > -0.5f ) {
+                float denom = sl - 2.0f * p1_sc + sr;
+                if( denom < -1.0e-4f ) {
+                    sub_k = Math.max(-0.5f, Math.min(0.5f, 0.5f * (sl - sr) / denom));
+                }
+            }
+        }
+        out[0] = nx_c;
+        out[1] = ny_c;
+        out[2] = (p1_k + sub_k) * ds_local;
+        out[3] = p1_sc;
+        return 1;
     }
 
     /** Multi-core fast crop rectangle finder for Super Panorama off-heap slabs.
@@ -3899,10 +4303,24 @@ public class PanoramaProcessor {
         for(int i = 0; i < n_tiles; i++) {
             int r = i / grid_cols;
             int c = (r % 2 == 0) ? (i % grid_cols) : ((grid_cols - 1) - (i % grid_cols));
-            double ideal_yaw = (grid_rows == 1)
-                    ? (pan_sign_1d * i * step_angle_x)
-                    : (is_front_facing ? -(c - c_mid) * step_angle_x : (c - c_mid) * step_angle_x);
-            double ideal_pitch = (grid_rows == 1) ? 0.0 : ((r_mid - r) * step_angle_y);
+            double ideal_yaw;
+            double ideal_pitch;
+            if( grid_rows == 1 ) {
+                ideal_yaw = pan_sign_1d * i * step_angle_x;
+                ideal_pitch = 0.0;
+            }
+            else if( camera_angle_x_deg > 0.0f && camera_angle_y_deg > 0.0f ) {
+                float [] grid_angles = MyApplicationInterface.computeSuperPanoramaGridAnglesDeg(
+                        c, r, grid_cols, grid_rows, camera_angle_x_deg, camera_angle_y_deg);
+                double ax_rad = Math.toRadians(grid_angles[0]);
+                double ay_rad = Math.toRadians(grid_angles[1]);
+                ideal_yaw = is_front_facing ? -ax_rad : ax_rad;
+                ideal_pitch = ay_rad;
+            }
+            else {
+                ideal_yaw = is_front_facing ? -(c - c_mid) * step_angle_x : (c - c_mid) * step_angle_x;
+                ideal_pitch = (r_mid - r) * step_angle_y;
+            }
             tile_ideal_yaw[i] = ideal_yaw;
             float [] R = selectTileRotationMatrix(gyro_rotation_matrices, i, ideal_yaw, ideal_pitch, is_front_facing);
             tile_matrices[i] = R;
@@ -4036,14 +4454,23 @@ public class PanoramaProcessor {
         }
         final float f_cam_f = (float) f_cam;
 
+        // Smooth wide-angle factor: 0.0 on telephoto (<=45 deg), ~0.45 on 1x (~70 deg), 1.0 on 0.6x ultrawide (>=100 deg)
+        final float max_fov_deg = (float) Math.toDegrees(Math.max(fov_x_rad, fov_y_rad));
+        final float wide_factor = Math.max(0.0f, Math.min(1.0f, (max_fov_deg - 45.0f) / 55.0f));
+
         // Scale-adaptive downsample factor (~420 px/radian -> keeps coarse search fast)
         final int DS = Math.max(1, Math.min(48, (int) Math.round(f_pano / 420.0)));
-        final int max_search_px = Math.max(12, (int) Math.round(Math.toRadians(7.0) * f_pano));
-        final int seam_half_width = Math.max(12, (int) Math.round(0.025 * f_pano));
-        final float edge_feather_px = Math.max(8.0f, 0.03f * Math.min(bitmap_width, bitmap_height));
+        final int max_search_px = Math.max(12, (int) Math.round(Math.toRadians(7.0 + 2.0 * wide_factor) * f_pano));
+        final int seam_half_width = Math.max(12, (int) Math.round((0.025 + 0.010 * wide_factor) * f_pano));
+        final float edge_feather_px = Math.max(8.0f, (0.03f + 0.035f * wide_factor) * Math.min(bitmap_width, bitmap_height));
         final float max_tile_radius = Math.max(16.0f, (float) (0.58 * Math.hypot(fov_x_rad, fov_y_rad) * f_pano));
         final float dist_to_q = 254.0f / max_tile_radius;
         final float q_to_dist = max_tile_radius / 254.0f;
+        // On wide/ultrawide lenses, penalize extreme outer border & corners during Voronoi seam competition
+        // so overlaps prefer clean interior pixels (outermost pixels with q_old==0 still render 100%).
+        final float wide_edge_margin = (0.04f + 0.10f * wide_factor) * Math.min(bitmap_width, bitmap_height);
+        final float inv_wide_edge_margin = (wide_edge_margin > 1.0e-3f) ? (1.0f / wide_edge_margin) : 0.0f;
+        final float wide_border_pen = 0.42f * max_tile_radius * wide_factor;
 
         // 2D neighbor drift & confidence grid for center-outward stitching
         float [][] placed_tx = new float[grid_rows][grid_cols];
@@ -4061,7 +4488,9 @@ public class PanoramaProcessor {
             int grid_c = (grid_r % 2 == 0) ? (i % grid_cols) : ((grid_cols - 1) - (i % grid_cols));
 
             Bitmap bmp = (step == 0) ? first_bmp : source.loadTile(i);
-            first_bmp = null;
+            if( step == 0 ) {
+                first_bmp = null;
+            }
             if( bmp == null )
                 continue;
             if( bmp.getWidth() != bitmap_width || bmp.getHeight() != bitmap_height ) {
@@ -4126,11 +4555,13 @@ public class PanoramaProcessor {
             int base_py0 = Math.max(0, (int) Math.floor(v0 - t_max_pitch * f_pano) - 2);
             int base_py1 = Math.min(panorama_height - 1, (int) Math.ceil(v0 - t_min_pitch * f_pano) + 2);
 
-            // 4-DOF Similarity parameters mapping tile canvas space -> aligned canvas space around (uc_0, vc_0):
-            // aligned_x = uc_0 + sim_a*(x - uc_0) - sim_b*(y - vc_0) + sim_tx
-            // aligned_y = vc_0 + sim_b*(x - uc_0) + sim_a*(y - vc_0) + sim_ty
+            // 6-DOF Affine parameters mapping tile canvas space -> aligned canvas space around (uc_0, vc_0):
+            // aligned_x = uc_0 + aff_xx*(x - uc_0) + aff_xy*(y - vc_0) + sim_tx
+            // aligned_y = vc_0 + aff_yx*(x - uc_0) + aff_yy*(y - vc_0) + sim_ty
+            // (Defaults to 4-DOF similarity: aff_xx = sim_a, aff_xy = -sim_b, aff_yx = sim_b, aff_yy = sim_a)
             float sim_a = 1.0f;
             float sim_b = 0.0f;
+            float aff_xx = 1.0f, aff_xy = 0.0f, aff_yx = 0.0f, aff_yy = 1.0f;
             // Confidence-weighted drift prior from already-placed 4-connected neighbors
             float prior_tx = 0.0f;
             float prior_ty = 0.0f;
@@ -4155,11 +4586,26 @@ public class PanoramaProcessor {
             float sim_ty = prior_ty;
             float tile_conf = (step == 0) ? 1.0f : 0.25f;
 
-            // 9x9 smooth elastic residual parallax grid (in source-canvas pixels)
-            final int MESH_N = 9;
+            // 21x21 smooth structure-aware elastic parallax mesh (in source-canvas pixels)
+            final int MESH_N = 21;
             float [] mesh_dx = new float[MESH_N * MESH_N];
             float [] mesh_dy = new float[MESH_N * MESH_N];
             boolean has_mesh = false;
+            // Saved Stage 4 RANSAC inliers & Stage 5 observations (reused by Stage 6C seam-crossing pinning)
+            float [] saved_inl_cx = null;
+            float [] saved_inl_cy = null;
+            float [] saved_inl_tx = null;
+            float [] saved_inl_ty = null;
+            float [] saved_inl_w = null;
+            int saved_inl_cnt = 0;
+            final int MESH_NODES = MESH_N * MESH_N;
+            final float [] mesh_obs_x = new float[MESH_NODES];
+            final float [] mesh_obs_y = new float[MESH_NODES];
+            final float [] mesh_obs_w2d = new float[MESH_NODES];
+            final float [] mesh_obs_nx = new float[MESH_NODES];
+            final float [] mesh_obs_ny = new float[MESH_NODES];
+            final float [] mesh_obs_nd = new float[MESH_NODES];
+            final float [] mesh_obs_w1d = new float[MESH_NODES];
 
             // Photometric equalization LUTs (linear-light RGB exposure + WB + tone-curve) & 5x5 local vignetting/HDR residual field
             final int [] lut_r = new int[256];
@@ -4170,7 +4616,7 @@ public class PanoramaProcessor {
             final int [] gain_grid_fp = new int[GAIN_N * GAIN_N];
             boolean has_gain_grid = false;
 
-            // Multi-scale anti-aliased Signed-Gradient+Luminance ZNCC + Harris 2D Corners + 4-DOF RANSAC + Elastic Mesh
+            // Multi-scale anti-aliased Signed-Gradient+Luminance ZNCC + Harris 2D Corners + 4-DOF/6-DOF RANSAC + Elastic Mesh
             if( step > 0 && base_px1 > base_px0 + 16 * DS && base_py1 > base_py0 + 16 * DS ) {
                 // 1. Build anti-aliased 1/DS grayscale + signed Sobel gradient maps for Tile i and padded Canvas window
                 int tw = (base_px1 - base_px0 + 1) / DS;
@@ -4525,7 +4971,8 @@ public class PanoramaProcessor {
                         final int ZONES = 8;
                         final int TOTAL_ZONES = ZONES * ZONES;
                         final int PATCH_R = 5; // 11x11 patch at 1/DS scale
-                        final int LOCAL_RAD = Math.max(5, (int) Math.round(Math.toRadians(2.0) * f_pano / DS));
+                        // Wider local anchor search on 1x/0.6x so outer corner distortion/focal-length drift locks cleanly
+                        final int LOCAL_RAD = Math.max(5, (int) Math.round(Math.toRadians(2.0 + 1.6 * wide_factor) * f_pano / DS));
                         final int f_best_off_x = best_off_x, f_best_off_y = best_off_y;
 
                         final float [] zone_tx = new float[TOTAL_ZONES];
@@ -4843,15 +5290,16 @@ public class PanoramaProcessor {
                             }
                         }
 
-                        // 4. Confidence-Weighted RANSAC 4-DOF Similarity Fit (tight bounds prevent multi-hop 5x5 spiral drift!)
+                        // 4. Confidence-Weighted RANSAC 4-DOF Similarity + Bounded 6-DOF Affine Fit (absorbs wide-angle corner stretch & shear!)
                         boolean [] inlier_flags = new boolean[n_anc];
                         int best_inliers = 0;
                         float best_inlier_weight = 0.0f;
-                        float inlier_thresh = Math.max(4.0f, 0.0040f * (float) f_pano);
+                        float inlier_thresh = Math.max(4.0f, (0.0040f + 0.0045f * wide_factor) * (float) f_pano);
                         float inlier_thresh_sq = inlier_thresh * inlier_thresh;
                         float min_pair_dist_sq = Math.max(24.0f * 24.0f, (0.08f * (float) f_pano) * (0.08f * (float) f_pano));
-                        final float MAX_SCALE_DEV = 0.04f; // +/- 4% max per-tile FOV scale adjustment
-                        final double MAX_ROT_RAD = Math.toRadians(5.0); // +/- 5 deg max per-tile roll correction
+                        final float MAX_SCALE_DEV = 0.04f + 0.06f * wide_factor; // +/-4% tele up to +/-10% ultrawide FOV tolerance
+                        final float MAX_ANISO_DEV = 0.04f + 0.06f * wide_factor; // absorbs high-pitch 1/cos(pitch) stretch on 1x/0.6x
+                        final double MAX_ROT_RAD = Math.toRadians(5.0 + 2.5 * wide_factor);
 
                         if( n_anc >= 3 ) {
                             // Evaluate pure-translation hypotheses from single anchors first (most stable on narrow overlaps)
@@ -4927,7 +5375,7 @@ public class PanoramaProcessor {
                                 }
                             }
 
-                            // Weighted Least-Squares Procrustes refit over all inliers
+                            // Weighted Least-Squares Procrustes refit + optional bounded 6-DOF Affine upgrade over all inliers
                             if( best_inliers >= 3 ) {
                                 float mean_tx = 0, mean_ty = 0, mean_cx = 0, mean_cy = 0;
                                 float w_tot = 0.0f;
@@ -4998,62 +5446,50 @@ public class PanoramaProcessor {
                                         sim_ty = mean_cy - mean_ty;
                                     }
 
+                                    // Initialize 2x2 affine matrix from validated 4-DOF similarity
+                                    aff_xx = sim_a;
+                                    aff_xy = -sim_b;
+                                    aff_yx = sim_b;
+                                    aff_yy = sim_a;
+
+                                    // Upgrade to bounded 6-DOF Affine when >= 6 well-spread 2D inliers exist
+                                    // (fixes wide-angle equirectangular 1/cos(pitch) stretch, focal-length error & corner shear!)
+                                    if( inl_cnt >= 6 ) {
+                                        float [] aff_out = new float[6];
+                                        if( fitBoundedAffine2D(
+                                                anc_tx, anc_ty, anc_cx, anc_cy, anc_w, inlier_flags, n_anc,
+                                                uc_0, vc_0, aff_xx, aff_xy, aff_yx, aff_yy, sim_tx, sim_ty,
+                                                min_pair_dist_sq, MAX_SCALE_DEV, MAX_ANISO_DEV, (float) MAX_ROT_RAD,
+                                                aff_out) ) {
+                                            aff_xx = aff_out[0];
+                                            aff_xy = aff_out[1];
+                                            aff_yx = aff_out[2];
+                                            aff_yy = aff_out[3];
+                                            sim_tx = aff_out[4];
+                                            sim_ty = aff_out[5];
+                                        }
+                                    }
+
                                     tile_conf = Math.min(1.0f, 0.45f + 0.04f * inl_cnt);
 
-                                    // 5. Build smooth 9x9 Elastic Residual Mesh from >= 5 strong inliers to absorb handheld parallax
-                                    if( inl_cnt >= 5 ) {
-                                        float det_m = sim_a * sim_a + sim_b * sim_b;
-                                        float inv_am = sim_a / det_m;
-                                        float inv_bm = sim_b / det_m;
-                                        float max_res = Math.max(5.0f, 0.006f * (float) f_pano);
-
-                                        float [] inl_cx = new float[inl_cnt];
-                                        float [] inl_cy = new float[inl_cnt];
-                                        float [] inl_rx = new float[inl_cnt];
-                                        float [] inl_ry = new float[inl_cnt];
+                                    // Save validated RANSAC inliers for fusion with Stage 5 dense post-affine mesh
+                                    if( inl_cnt > 0 ) {
+                                        saved_inl_cx = new float[inl_cnt];
+                                        saved_inl_cy = new float[inl_cnt];
+                                        saved_inl_tx = new float[inl_cnt];
+                                        saved_inl_ty = new float[inl_cnt];
+                                        saved_inl_w = new float[inl_cnt];
                                         int idx_i = 0;
                                         for(int k = 0; k < n_anc; k++) {
                                             if( !inlier_flags[k] ) continue;
-                                            float rx = anc_cx[k] - uc_0 - sim_tx;
-                                            float ry = anc_cy[k] - vc_0 - sim_ty;
-                                            float pred_src_x = uc_0 + inv_am * rx + inv_bm * ry;
-                                            float pred_src_y = vc_0 - inv_bm * rx + inv_am * ry;
-                                            float res_x = Math.max(-max_res, Math.min(max_res, anc_tx[k] - pred_src_x));
-                                            float res_y = Math.max(-max_res, Math.min(max_res, anc_ty[k] - pred_src_y));
-                                            inl_cx[idx_i] = anc_cx[k];
-                                            inl_cy[idx_i] = anc_cy[k];
-                                            inl_rx[idx_i] = res_x;
-                                            inl_ry[idx_i] = res_y;
+                                            saved_inl_cx[idx_i] = anc_cx[k];
+                                            saved_inl_cy[idx_i] = anc_cy[k];
+                                            saved_inl_tx[idx_i] = anc_tx[k];
+                                            saved_inl_ty[idx_i] = anc_ty[k];
+                                            saved_inl_w[idx_i] = anc_w[k];
                                             idx_i++;
                                         }
-
-                                        int m_px0 = Math.max(0, base_px0 + Math.round(sim_tx) - 32);
-                                        int m_px1 = Math.min(panorama_width - 1, base_px1 + Math.round(sim_tx) + 32);
-                                        int m_py0 = Math.max(0, base_py0 + Math.round(sim_ty) - 32);
-                                        int m_py1 = Math.min(panorama_height - 1, base_py1 + Math.round(sim_ty) + 32);
-                                        float sigma_sq = Math.max(24.0f * 24.0f, (0.09f * (float) f_pano) * (0.09f * (float) f_pano));
-                                        float prior_w = 0.45f / sigma_sq; // smoothly decays parallax warp to 0 outside overlap region
-
-                                        for(int my = 0; my < MESH_N; my++) {
-                                            float gy = m_py0 + (m_py1 - m_py0) * (my / (float) (MESH_N - 1));
-                                            for(int mx = 0; mx < MESH_N; mx++) {
-                                                float gx = m_px0 + (m_px1 - m_px0) * (mx / (float) (MESH_N - 1));
-                                                float w_sum_m = prior_w;
-                                                float rx_sum = 0.0f;
-                                                float ry_sum = 0.0f;
-                                                for(int k = 0; k < inl_cnt; k++) {
-                                                    float dx = gx - inl_cx[k];
-                                                    float dy = gy - inl_cy[k];
-                                                    float w = 1.0f / (dx * dx + dy * dy + sigma_sq);
-                                                    w_sum_m += w;
-                                                    rx_sum += w * inl_rx[k];
-                                                    ry_sum += w * inl_ry[k];
-                                                }
-                                                mesh_dx[my * MESH_N + mx] = rx_sum / w_sum_m;
-                                                mesh_dy[my * MESH_N + mx] = ry_sum / w_sum_m;
-                                            }
-                                        }
-                                        has_mesh = true;
+                                        saved_inl_cnt = idx_i;
                                     }
                                 }
                             }
@@ -5064,6 +5500,7 @@ public class PanoramaProcessor {
                                 // Ambiguous or featureless overlap (e.g., blank sky): hold neighbor prior cleanly
                                 sim_a = 1.0f;
                                 sim_b = 0.0f;
+                                aff_xx = 1.0f; aff_xy = 0.0f; aff_yx = 0.0f; aff_yy = 1.0f;
                                 sim_tx = prior_tx;
                                 sim_ty = prior_ty;
                                 tile_conf = 0.15f;
@@ -5075,6 +5512,7 @@ public class PanoramaProcessor {
                         else {
                             sim_a = 1.0f;
                             sim_b = 0.0f;
+                            aff_xx = 1.0f; aff_xy = 0.0f; aff_yx = 0.0f; aff_yy = 1.0f;
                             sim_tx = prior_tx;
                             sim_ty = prior_ty;
                             tile_conf = 0.15f;
@@ -5092,14 +5530,17 @@ public class PanoramaProcessor {
             placed_conf[grid_r][grid_c] = tile_conf;
             placed_grid[grid_r][grid_c] = true;
 
-            // Compute aligned destination bounding box on spherical canvas
-            final float det = sim_a * sim_a + sim_b * sim_b;
-            final float inv_a = sim_a / det;
-            final float inv_b = sim_b / det;
+            // Compute aligned destination bounding box on spherical canvas using 2x2 affine inverse
+            final float det = aff_xx * aff_yy - aff_xy * aff_yx;
+            final float inv_det = 1.0f / det;
+            final float inv_xx = aff_yy * inv_det;
+            final float inv_xy = -aff_xy * inv_det;
+            final float inv_yx = -aff_yx * inv_det;
+            final float inv_yy = aff_xx * inv_det;
             final float uc_aligned = uc_0 + sim_tx;
             final float vc_aligned = vc_0 + sim_ty;
 
-            int margin_expand = Math.max(32, (int) Math.ceil(0.08 * Math.max(base_px1 - base_px0, base_py1 - base_py0)));
+            int margin_expand = Math.max(32, (int) Math.ceil((0.08 + 0.04 * wide_factor) * Math.max(base_px1 - base_px0, base_py1 - base_py0)));
             int px0 = Math.max(0, base_px0 + Math.round(sim_tx) - margin_expand);
             int px1 = Math.min(panorama_width - 1, base_px1 + Math.round(sim_tx) + margin_expand);
             int py0 = Math.max(0, base_py0 + Math.round(sim_ty) - margin_expand);
@@ -5111,6 +5552,202 @@ public class PanoramaProcessor {
             int mesh_py1 = Math.min(panorama_height - 1, base_py1 + Math.round(sim_ty) + 32);
             float inv_mesh_w = (mesh_px1 > mesh_px0) ? ((MESH_N - 1.0f) / (mesh_px1 - mesh_px0)) : 0.0f;
             float inv_mesh_h = (mesh_py1 > mesh_py0) ? ((MESH_N - 1.0f) / (mesh_py1 - mesh_py0)) : 0.0f;
+
+            // 5. Post-Affine Multi-Core 21x21 Active Feature-Seeking Elastic Mesh:
+            //    - Scans inside every mesh cell to lock directly onto wooden beams, painting frames & corners (zero blind spots!)
+            //    - Matches 2D corners/textures via 2D ZNCC + true local-maxima peak gating + sub-pixel parabolic fit
+            //    - Matches 1D straight edges (wooden ceiling beams, painting sides, moldings) strictly perpendicular
+            //      to the edge normal via bilinear 1D normal-flow ZNCC (no wide-beam main-lobe self-rejection!)
+            final float max_local_warp = Math.max(12.0f + 12.0f * wide_factor, (0.008f + 0.024f * wide_factor) * (float) f_pano);
+            final int ds_local = Math.max(1, Math.min(8, (int) Math.round(f_pano / 750.0)));
+            final int local_r = Math.max(5, Math.min(24, (int) Math.ceil(max_local_warp / ds_local)));
+            final float mesh_cell_w = (mesh_px1 - mesh_px0) / (float) (MESH_N - 1);
+            final float mesh_cell_h = (mesh_py1 - mesh_py0) / (float) (MESH_N - 1);
+            final float mesh_smooth_w = 0.24f - 0.12f * wide_factor;
+            final float mesh_damp_w = 0.008f - 0.004f * wide_factor;
+
+            if( step > 0 && tile_conf >= 0.30f && mesh_px1 > mesh_px0 + 64 && mesh_py1 > mesh_py0 + 64 ) {
+                final int PR = 5; // 11x11 interior patch
+                final int P_PAD = PR + 1; // 13x13 with Sobel border
+                final int PW = 2 * P_PAD + 1;
+                final int WR = local_r + P_PAD;
+                final int WW = 2 * WR + 1;
+
+                final int f_mpx0 = mesh_px0, f_mpx1 = mesh_px1, f_mpy0 = mesh_py0, f_mpy1 = mesh_py1;
+                final float f_aff_xx = aff_xx, f_aff_xy = aff_xy, f_aff_yx = aff_yx, f_aff_yy = aff_yy;
+                final float f_inv_xx = inv_xx, f_inv_xy = inv_xy, f_inv_yx = inv_yx, f_inv_yy = inv_yy;
+                final float f_uc_al = uc_aligned, f_vc_al = vc_aligned;
+                final int [] f_m_tile_arr = tile_arr;
+                final IntBuffer f_m_tile_pixels = tile_pixels;
+                final float [] f_m_R = R;
+                final float [] f_m_sy = sin_yaw_tab, f_m_cy = cos_yaw_tab;
+                final float [] f_m_sp = sin_pitch_tab, f_m_cp = cos_pitch_tab;
+                final float seam_boost_rad = 0.35f * max_tile_radius;
+                final int seek_rx = Math.max(0, Math.round(0.38f * mesh_cell_w));
+                final int seek_ry = Math.max(0, Math.round(0.38f * mesh_cell_h));
+
+                final AtomicInteger next_node = new AtomicInteger(0);
+                int m_workers = (worker_pool != null) ? worker_pool_size : 1;
+                runParallel(worker_pool, m_workers, () -> {
+                    final short [] tp_lum = new short[PW * PW];
+                    final short [] tp_gx = new short[PW * PW];
+                    final short [] tp_gy = new short[PW * PW];
+                    final short [] cw_lum = new short[WW * WW];
+                    final short [] cw_gx = new short[WW * WW];
+                    final short [] cw_gy = new short[WW * WW];
+                    final byte [] cw_mask = new byte[WW * WW];
+                    final byte [] cw_imask = new byte[WW * WW];
+                    final int [] row_scratch = new int[(WW - 1) * ds_local + 2];
+                    final float [] norm_scores = new float[2 * local_r + 1];
+                    final float [] match_out = new float[5];
+                    final int [] seek_offs_x = (seek_rx >= 8) ? new int[]{ 0, -seek_rx, seek_rx, -(seek_rx >> 1), (seek_rx >> 1) } : new int[]{ 0 };
+                    final int [] seek_offs_y = (seek_ry >= 8) ? new int[]{ 0, -seek_ry, seek_ry, -(seek_ry >> 1), (seek_ry >> 1) } : new int[]{ 0 };
+
+                    while( true ) {
+                        int n_idx = next_node.getAndIncrement();
+                        if( n_idx >= MESH_NODES ) break;
+                        int my = n_idx / MESH_N;
+                        int mx = n_idx % MESH_N;
+                        int base_gx = Math.round(f_mpx0 + (f_mpx1 - f_mpx0) * (mx / (float) (MESH_N - 1)));
+                        int base_gy = Math.round(f_mpy0 + (f_mpy1 - f_mpy0) * (my / (float) (MESH_N - 1)));
+
+                        // Active feature-seeking inside cell (mx, my): pick strongest edge/beam/corner instead of blind blank plaster
+                        int gx = base_gx;
+                        int gy = base_gy;
+                        int best_q_c = 0;
+                        int best_grad_score = -1;
+                        int min_b = WR * ds_local + 2;
+                        int max_bx_c = panorama_width - WR * ds_local - 2;
+                        int max_by_c = panorama_height - WR * ds_local - 2;
+                        int g_step = Math.max(2, ds_local * 2);
+
+                        for(int oy : seek_offs_y) {
+                            int cy_s = base_gy + oy;
+                            if( cy_s < min_b || cy_s >= max_by_c ) continue;
+                            IntBuffer c_chk = accum_slabs[cy_s / rows_per_slab].duplicate();
+                            int c_ro = (cy_s % rows_per_slab) * panorama_width;
+                            float ry_s = cy_s - f_vc_al;
+                            for(int ox : seek_offs_x) {
+                                int cx_s = base_gx + ox;
+                                if( cx_s < min_b || cx_s >= max_bx_c ) continue;
+                                int q_chk = c_chk.get(c_ro + cx_s) >>> 24;
+                                if( q_chk == 0 ) continue;
+                                float rx_s = cx_s - f_uc_al;
+                                int spx = Math.round(uc_0 + f_inv_xx * rx_s + f_inv_xy * ry_s);
+                                int spy = Math.round(vc_0 + f_inv_yx * rx_s + f_inv_yy * ry_s);
+                                int lc = sampleProjectedTileLum(f_m_tile_arr, f_m_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                        f_cam_f, f_m_R, f_m_sy, f_m_cy, f_m_sp, f_m_cp, panorama_width, panorama_height, spx, spy, 8);
+                                if( lc < 0 ) continue;
+                                int lx = sampleProjectedTileLum(f_m_tile_arr, f_m_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                        f_cam_f, f_m_R, f_m_sy, f_m_cy, f_m_sp, f_m_cp, panorama_width, panorama_height, spx + g_step, spy, 6);
+                                int ly = sampleProjectedTileLum(f_m_tile_arr, f_m_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                        f_cam_f, f_m_R, f_m_sy, f_m_cy, f_m_sp, f_m_cp, panorama_width, panorama_height, spx, spy + g_step, 6);
+                                if( lx < 0 || ly < 0 ) continue;
+                                int g_mag = Math.abs(lx - lc) + Math.abs(ly - lc);
+                                if( g_mag > best_grad_score ) {
+                                    best_grad_score = g_mag;
+                                    gx = cx_s;
+                                    gy = cy_s;
+                                    best_q_c = q_chk;
+                                }
+                            }
+                        }
+                        if( best_q_c == 0 ) continue;
+
+                        // Sample 13x13 post-affine tile luminance patch centered at strongest feature (gx, gy)
+                        boolean t_ok = true;
+                        for(int py_p = -P_PAD; py_p <= P_PAD && t_ok; py_p++) {
+                            int cpy = gy + py_p * ds_local;
+                            float ry_p = cpy - f_vc_al;
+                            int row_off = (py_p + P_PAD) * PW;
+                            for(int px_p = -P_PAD; px_p <= P_PAD; px_p++) {
+                                int cpx = gx + px_p * ds_local;
+                                float rx_p = cpx - f_uc_al;
+                                int spx = Math.round(uc_0 + f_inv_xx * rx_p + f_inv_xy * ry_p);
+                                int spy = Math.round(vc_0 + f_inv_yx * rx_p + f_inv_yy * ry_p);
+                                int l = sampleProjectedTileLum(f_m_tile_arr, f_m_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                        f_cam_f, f_m_R, f_m_sy, f_m_cy, f_m_sp, f_m_cp,
+                                        panorama_width, panorama_height, spx, spy, 6);
+                                if( l < 0 ) {
+                                    t_ok = false;
+                                    break;
+                                }
+                                tp_lum[row_off + px_p + P_PAD] = (short) l;
+                            }
+                        }
+                        if( !t_ok ) continue;
+
+                        int m_type = matchLocalStructurePatch(
+                                tp_lum, tp_gx, tp_gy, PR, P_PAD, PW,
+                                accum_slabs, rows_per_slab, panorama_width, gx, gy, ds_local, local_r,
+                                cw_lum, cw_gx, cw_gy, cw_mask, cw_imask, row_scratch, norm_scores,
+                                match_out);
+                        if( m_type == 0 ) continue;
+
+                        // Strong weight boost right near the seam zone so beams/paintings connect seamlessly
+                        float dist_old_n = (best_q_c - 1) * q_to_dist;
+                        float dist_new_n = (float) Math.hypot(gx - f_uc_al, gy - f_vc_al);
+                        float seam_prox = Math.max(0.0f, 1.0f - Math.abs(dist_old_n - dist_new_n) / Math.max(1.0f, seam_boost_rad));
+                        float seam_mult = 1.0f + 2.0f * seam_prox;
+
+                        if( m_type == 2 ) {
+                            float dx_px = match_out[0];
+                            float dy_px = match_out[1];
+                            float score = match_out[2];
+                            float res_sx = f_inv_xx * (-dx_px) + f_inv_xy * (-dy_px);
+                            float res_sy = f_inv_yx * (-dx_px) + f_inv_yy * (-dy_px);
+                            if( Math.hypot(res_sx, res_sy) <= max_local_warp ) {
+                                mesh_obs_x[n_idx] = res_sx;
+                                mesh_obs_y[n_idx] = res_sy;
+                                mesh_obs_w2d[n_idx] = Math.max(0.5f, (score - 0.44f) * 4.5f) * seam_mult;
+                            }
+                        }
+                        else if( m_type == 1 ) {
+                            float nx_c = match_out[0];
+                            float ny_c = match_out[1];
+                            float d_px = match_out[2];
+                            float score = match_out[3];
+                            float mx_n = f_aff_xx * nx_c + f_aff_yx * ny_c;
+                            float my_n = f_aff_xy * nx_c + f_aff_yy * ny_c;
+                            float m_len = (float) Math.hypot(mx_n, my_n);
+                            if( m_len > 1.0e-3f ) {
+                                float nd_src = -d_px / m_len;
+                                if( Math.abs(nd_src) <= max_local_warp ) {
+                                    mesh_obs_nx[n_idx] = mx_n / m_len;
+                                    mesh_obs_ny[n_idx] = my_n / m_len;
+                                    mesh_obs_nd[n_idx] = nd_src;
+                                    mesh_obs_w1d[n_idx] = Math.max(0.6f, (score - 0.48f) * 4.2f) * seam_mult;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Fuse validated Stage 4 RANSAC Harris inliers into nearest mesh nodes where no stronger 2D match exists
+                for(int k = 0; k < saved_inl_cnt; k++) {
+                    float rx = saved_inl_cx[k] - uc_aligned;
+                    float ry = saved_inl_cy[k] - vc_aligned;
+                    float pred_sx = uc_0 + inv_xx * rx + inv_xy * ry;
+                    float pred_sy = vc_0 + inv_yx * rx + inv_yy * ry;
+                    float res_x = Math.max(-max_local_warp, Math.min(max_local_warp, saved_inl_tx[k] - pred_sx));
+                    float res_y = Math.max(-max_local_warp, Math.min(max_local_warp, saved_inl_ty[k] - pred_sy));
+                    int mx = Math.max(0, Math.min(MESH_N - 1, Math.round((saved_inl_cx[k] - mesh_px0) * inv_mesh_w)));
+                    int my = Math.max(0, Math.min(MESH_N - 1, Math.round((saved_inl_cy[k] - mesh_py0) * inv_mesh_h)));
+                    int n_idx = my * MESH_N + mx;
+                    float w_inl = Math.max(0.4f, saved_inl_w[k] * 1.4f);
+                    if( mesh_obs_w2d[n_idx] < w_inl ) {
+                        mesh_obs_x[n_idx] = res_x;
+                        mesh_obs_y[n_idx] = res_y;
+                        mesh_obs_w2d[n_idx] = w_inl;
+                    }
+                }
+
+                has_mesh = solveAnisotropicElasticMesh(
+                        MESH_N, mesh_obs_x, mesh_obs_y, mesh_obs_w2d,
+                        mesh_obs_nx, mesh_obs_ny, mesh_obs_nd, mesh_obs_w1d,
+                        mesh_cell_w, mesh_cell_h, max_local_warp, mesh_smooth_w, mesh_damp_w,
+                        mesh_dx, mesh_dy);
+            }
 
             // 6. Robust Linear-Light RGB Exposure + White-Balance + Tone-Curve LUT & 5x5 Local Vignetting/HDR Equalization
             float inv_gain_w = (mesh_px1 > mesh_px0) ? ((GAIN_N - 1.0f) / (mesh_px1 - mesh_px0)) : 0.0f;
@@ -5157,8 +5794,8 @@ public class PanoramaProcessor {
 
                         float rx = px - uc_aligned;
                         float ry = py - vc_aligned;
-                        float spx_f = uc_0 + inv_a * rx + inv_b * ry;
-                        float spy_f = vc_0 - inv_b * rx + inv_a * ry;
+                        float spx_f = uc_0 + inv_xx * rx + inv_xy * ry;
+                        float spy_f = vc_0 + inv_yx * rx + inv_yy * ry;
                         if( has_mesh ) {
                             float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - mesh_px0) * inv_mesh_w));
                             int mx_0 = (int) mx_f;
@@ -5353,7 +5990,11 @@ public class PanoramaProcessor {
             }
             final long tile_aligned_ms = System.currentTimeMillis();
 
-            // 7. Multi-Core Render Tile i using Voronoi Nearest-Center Ownership + Fast Packed-RB Bilinear Resampling
+            // 6B. Content-Aware 2D Graph-Cut (Dinic Max-Flow) Optimal Minimum-Energy Seam Routing:
+            //     Routes the seam through flat, matching wall/ceiling/sky regions and cleanly AROUND
+            //     moving people, wooden ceiling beams, painting frames, and un-warpable depth parallax.
+            final int total_rows = py1 - py0 + 1;
+            final int row_w = px1 - px0 + 1;
             final int max_bx = bitmap_width - 2;
             final int max_by = bitmap_height - 2;
             final boolean f_apply_lut = apply_lut;
@@ -5369,7 +6010,7 @@ public class PanoramaProcessor {
             final boolean f_has_mesh = has_mesh;
             final float [] f_mesh_dx = mesh_dx;
             final float [] f_mesh_dy = mesh_dy;
-            final int f_px0 = px0;
+            final int f_px0 = px0, f_py0 = py0;
             final int f_mesh_px0 = mesh_px0, f_mesh_py0 = mesh_py0;
             final float f_inv_mesh_w = inv_mesh_w, f_inv_mesh_h = inv_mesh_h;
             final int [] f_tile_arr = tile_arr;
@@ -5378,10 +6019,430 @@ public class PanoramaProcessor {
             final float [] f_cos_yaw = cos_yaw_tab;
             final float [] f_sin_pitch = sin_pitch_tab;
             final float [] f_cos_pitch = cos_pitch_tab;
+            final float inv_half_bw = 1.0f / Math.max(1.0f, half_bw);
+            final float inv_half_bh = 1.0f / Math.max(1.0f, half_bh);
 
-            final int total_rows = py1 - py0 + 1;
+            boolean has_seam_sdf = false;
+            float [] seam_sdf_arr = null;
+            int seam_sw = 0, seam_sh = 0, seam_ds = 1;
+
+            if( step > 0 && row_w >= 48 && total_rows >= 48 ) {
+                seam_ds = Math.max(8, Math.min(32, Math.max(row_w, total_rows) / 110));
+                seam_sw = (row_w + seam_ds - 1) / seam_ds;
+                seam_sh = (total_rows + seam_ds - 1) / seam_ds;
+                if( seam_sw >= 6 && seam_sh >= 6 && seam_sw * seam_sh <= 20000 ) {
+                    final int f_sw = seam_sw, f_sh = seam_sh, f_sds = seam_ds;
+                    final int s_total = f_sw * f_sh;
+                    final byte [] s_state = new byte[s_total];
+                    final float [] s_cost = new float[s_total];
+                    final float [] s_geo = new float[s_total];
+                    final int [] s_trgb = new int[s_total];
+                    final int [] s_crgb = new int[s_total];
+                    final short [] s_tlum = new short[s_total];
+                    final short [] s_clum = new short[s_total];
+                    final byte [] s_both = new byte[s_total];
+                    final float seam_corridor_px = Math.max(seam_half_width * 2.5f, (0.16f + 0.14f * wide_factor) * max_tile_radius);
+                    final float edge_safe_margin = edge_feather_px * 1.15f;
+
+                    final AtomicInteger next_sy = new AtomicInteger(0);
+                    int s_workers = (f_sh >= 16 && worker_pool != null) ? worker_pool_size : 1;
+                    runParallel(worker_pool, s_workers, () -> {
+                        int cur_s_idx = -1;
+                        IntBuffer cur_s = null;
+                        while( true ) {
+                            int sy = next_sy.getAndIncrement();
+                            if( sy >= f_sh ) break;
+                            int py = Math.min(py1, f_py0 + sy * f_sds + (f_sds >> 1));
+                            int slab_idx = py / rows_per_slab;
+                            if( slab_idx != cur_s_idx ) {
+                                cur_s = accum_slabs[slab_idx].duplicate();
+                                cur_s_idx = slab_idx;
+                            }
+                            int slab_row_off = (py % rows_per_slab) * panorama_width;
+                            float ry = py - vc_aligned;
+                            float ry_sq = ry * ry;
+                            float row_src_px_base = uc_0 + inv_xy * ry;
+                            float row_src_py_base = vc_0 + inv_yy * ry;
+
+                            int my_0 = 0; float my_frac = 0.0f, imy = 1.0f;
+                            if( f_has_mesh ) {
+                                float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (py - f_mesh_py0) * f_inv_mesh_h));
+                                my_0 = (int) my_f; my_frac = my_f - my_0; imy = 1.0f - my_frac;
+                            }
+                            int gy_0 = 0; float gy_frac = 0.0f, igy = 1.0f;
+                            if( f_has_gain_grid ) {
+                                float gy_f = Math.max(0.0f, Math.min(GAIN_N - 1.001f, (py - f_mesh_py0) * f_inv_gain_h));
+                                gy_0 = (int) gy_f; gy_frac = gy_f - gy_0; igy = 1.0f - gy_frac;
+                            }
+
+                            int dst_ro = sy * f_sw;
+                            for(int sx = 0; sx < f_sw; sx++) {
+                                int px = Math.min(px1, f_px0 + sx * f_sds + (f_sds >> 1));
+                                int u = dst_ro + sx;
+                                int pk = cur_s.get(slab_row_off + px);
+                                int q_old = pk >>> 24;
+                                boolean has_c = (q_old != 0);
+
+                                float rx = px - uc_aligned;
+                                float src_px = row_src_px_base + inv_xx * rx;
+                                float src_py = row_src_py_base + inv_yx * rx;
+                                if( f_has_mesh ) {
+                                    float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - f_mesh_px0) * f_inv_mesh_w));
+                                    int mx_0 = (int) mx_f;
+                                    float mx_frac = mx_f - mx_0;
+                                    float imx = 1.0f - mx_frac;
+                                    int m_idx = my_0 * MESH_N + mx_0;
+                                    src_px += (f_mesh_dx[m_idx] * imx + f_mesh_dx[m_idx + 1] * mx_frac) * imy +
+                                              (f_mesh_dx[m_idx + MESH_N] * imx + f_mesh_dx[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                                    src_py += (f_mesh_dy[m_idx] * imx + f_mesh_dy[m_idx + 1] * mx_frac) * imy +
+                                              (f_mesh_dy[m_idx + MESH_N] * imx + f_mesh_dy[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                                }
+
+                                boolean has_t = false;
+                                int cr = 0, cg = 0, cb = 0;
+                                float dist_eff_f = 0.0f;
+                                float edge_dist = 0.0f;
+                                if( src_px >= 0.0f && src_px < (float) panorama_width && src_py >= 0.0f && src_py < (float) panorama_height ) {
+                                    int isx = Math.min(panorama_width - 1, (int) src_px);
+                                    float fsx = src_px - isx;
+                                    float sy_t = f_sin_yaw[isx] + fsx * (f_sin_yaw[isx + 1] - f_sin_yaw[isx]);
+                                    float cy_t = f_cos_yaw[isx] + fsx * (f_cos_yaw[isx + 1] - f_cos_yaw[isx]);
+                                    int isy = Math.min(panorama_height - 1, (int) src_py);
+                                    float fsy = src_py - isy;
+                                    float sp_t = f_sin_pitch[isy] + fsy * (f_sin_pitch[isy + 1] - f_sin_pitch[isy]);
+                                    float cp_t = f_cos_pitch[isy] + fsy * (f_cos_pitch[isy + 1] - f_cos_pitch[isy]);
+                                    float vwx = sy_t * cp_t;
+                                    float vwz = -cy_t * cp_t;
+                                    float vlz = r2 * vwx + r5 * sp_t + r8 * vwz;
+                                    if( vlz < -1.0e-4f ) {
+                                        float inv_z = -f_cam_f / vlz;
+                                        float bx = half_bw + (r0 * vwx + r3 * sp_t + r6 * vwz) * inv_z;
+                                        float by = half_bh - (r1 * vwx + r4 * sp_t + r7 * vwz) * inv_z;
+                                        if( bx >= 0.0f && bx <= max_bx && by >= 0.0f && by <= max_by ) {
+                                            has_t = true;
+                                            int ix = (int) bx;
+                                            int iy = (int) by;
+                                            int p_idx = iy * bitmap_width + ix;
+                                            int tc = (f_tile_arr != null) ? f_tile_arr[p_idx] : f_tile_pixels.get(p_idx);
+                                            cr = (tc >>> 16) & 0xFF;
+                                            cg = (tc >>> 8) & 0xFF;
+                                            cb = tc & 0xFF;
+                                            if( f_apply_lut ) {
+                                                cr = lut_r[cr];
+                                                cg = lut_g[cg];
+                                                cb = lut_b[cb];
+                                            }
+                                            if( f_has_gain_grid ) {
+                                                float gx_f = Math.max(0.0f, Math.min(GAIN_N - 1.001f, (px - f_mesh_px0) * f_inv_gain_w));
+                                                int gx_0 = (int) gx_f;
+                                                float gx_frac = gx_f - gx_0;
+                                                float igx = 1.0f - gx_frac;
+                                                int g_idx = gy_0 * GAIN_N + gx_0;
+                                                int g_fp = Math.round(
+                                                        (gain_grid_fp[g_idx] * igx + gain_grid_fp[g_idx + 1] * gx_frac) * igy +
+                                                        (gain_grid_fp[g_idx + GAIN_N] * igx + gain_grid_fp[g_idx + GAIN_N + 1] * gx_frac) * gy_frac);
+                                                if( g_fp != 256 ) {
+                                                    cr = Math.min(255, (cr * g_fp + 128) >> 8);
+                                                    cg = Math.min(255, (cg * g_fp + 128) >> 8);
+                                                    cb = Math.min(255, (cb * g_fp + 128) >> 8);
+                                                }
+                                            }
+                                            dist_eff_f = (float) Math.sqrt(rx * rx + ry_sq);
+                                            edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
+                                            if( wide_border_pen > 0.0f ) {
+                                                float border_frac = (edge_dist < wide_edge_margin) ? (1.0f - edge_dist * inv_wide_edge_margin) : 0.0f;
+                                                float nx_r = (bx - half_bw) * inv_half_bw;
+                                                float ny_r = (by - half_bh) * inv_half_bh;
+                                                float r_sq = nx_r * nx_r + ny_r * ny_r;
+                                                float corner_frac = (r_sq > 0.72f) ? Math.min(1.0f, (r_sq - 0.72f) * (1.0f / 1.15f)) : 0.0f;
+                                                float pen_frac = Math.max(border_frac, corner_frac);
+                                                if( pen_frac > 0.0f ) {
+                                                    dist_eff_f += wide_border_pen * pen_frac * pen_frac;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if( !has_c && !has_t ) {
+                                    s_state[u] = 0;
+                                }
+                                else if( has_c && !has_t ) {
+                                    s_state[u] = 1;
+                                }
+                                else if( !has_c ) {
+                                    s_state[u] = 2;
+                                }
+                                else {
+                                    s_both[u] = 1;
+                                    s_trgb[u] = (cr << 16) | (cg << 8) | cb;
+                                    s_crgb[u] = pk & 0xFFFFFF;
+                                    s_tlum[u] = (short) ((cr * 77 + cg * 150 + cb * 29) >> 8);
+                                    int r_old = (pk >>> 16) & 0xFF;
+                                    int g_old = (pk >>> 8) & 0xFF;
+                                    int b_old = pk & 0xFF;
+                                    s_clum[u] = (short) ((r_old * 77 + g_old * 150 + b_old * 29) >> 8);
+
+                                    float dist_old_f = (q_old - 1) * q_to_dist;
+                                    float geo_delta = dist_old_f - dist_eff_f;
+                                    if( edge_dist < edge_safe_margin || geo_delta <= -seam_corridor_px ) {
+                                        s_state[u] = 1;
+                                    }
+                                    else if( geo_delta >= seam_corridor_px ) {
+                                        s_state[u] = 2;
+                                    }
+                                    else {
+                                        s_state[u] = 3;
+                                        s_geo[u] = (geo_delta / seam_corridor_px) * 6.0f;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    // Evaluate per-cell color + structural-gradient mismatch + flat-surface preference cost
+                    for(int sy = 0; sy < f_sh; sy++) {
+                        int ro = sy * f_sw;
+                        for(int sx = 0; sx < f_sw; sx++) {
+                            int u = ro + sx;
+                            if( s_both[u] == 0 ) continue;
+                            int tr = (s_trgb[u] >>> 16) & 0xFF;
+                            int tg = (s_trgb[u] >>> 8) & 0xFF;
+                            int tb = s_trgb[u] & 0xFF;
+                            int cr_o = (s_crgb[u] >>> 16) & 0xFF;
+                            int cg_o = (s_crgb[u] >>> 8) & 0xFF;
+                            int cb_o = s_crgb[u] & 0xFF;
+                            float rgb_diff = Math.abs(tr - cr_o) + Math.abs(tg - cg_o) + Math.abs(tb - cb_o);
+
+                            float grad_diff = 0.0f;
+                            float max_edge = 0.0f;
+                            if( sx > 0 && sx < f_sw - 1 && sy > 0 && sy < f_sh - 1 &&
+                                s_both[u - 1] != 0 && s_both[u + 1] != 0 &&
+                                s_both[u - f_sw] != 0 && s_both[u + f_sw] != 0 ) {
+                                int tgx = s_tlum[u + 1] - s_tlum[u - 1];
+                                int tgy = s_tlum[u + f_sw] - s_tlum[u - f_sw];
+                                int cgx = s_clum[u + 1] - s_clum[u - 1];
+                                int cgy = s_clum[u + f_sw] - s_clum[u - f_sw];
+                                grad_diff = Math.abs(tgx - cgx) + Math.abs(tgy - cgy);
+                                max_edge = Math.max(Math.abs(tgx) + Math.abs(tgy), Math.abs(cgx) + Math.abs(cgy));
+                            }
+                            s_cost[u] = rgb_diff + 1.8f * grad_diff + 0.25f * max_edge;
+                        }
+                    }
+
+                    float [] sdf_out = new float[s_total];
+                    if( computeGraphCutSeamSdf(f_sw, f_sh, f_sds, s_state, s_cost, s_geo, sdf_out) ) {
+                        seam_sdf_arr = sdf_out;
+                        has_seam_sdf = true;
+
+                        // 6C. Seam-Crossing Precision Pinning:
+                        //     Walks along the EXACT Graph-Cut seam curve; wherever a wooden beam, painting edge,
+                        //     or architectural line crosses the seam with any residual offset, pins that exact
+                        //     crossing into the 21x21 elastic mesh and re-solves (<0.5 ms) so lines warp smoothly
+                        //     through the seam with ZERO abrupt cutting!
+                        if( tile_conf >= 0.30f && mesh_px1 > mesh_px0 + 64 && mesh_py1 > mesh_py0 + 64 ) {
+                            final int MAX_SEAM_PTS = 56;
+                            final int [] sp_x = new int[MAX_SEAM_PTS];
+                            final int [] sp_y = new int[MAX_SEAM_PTS];
+                            int n_raw_bnd = 0;
+                            for(int sy = 1; sy < f_sh - 1; sy++) {
+                                int ro = sy * f_sw;
+                                for(int sx = 1; sx < f_sw - 1; sx++) {
+                                    int u = ro + sx;
+                                    if( s_both[u] == 0 || sdf_out[u] < 0.0f ) continue;
+                                    if( sdf_out[u - 1] < 0.0f || sdf_out[u + 1] < 0.0f ||
+                                        sdf_out[u - f_sw] < 0.0f || sdf_out[u + f_sw] < 0.0f ) {
+                                        n_raw_bnd++;
+                                    }
+                                }
+                            }
+                            int bnd_stride = Math.max(1, n_raw_bnd / MAX_SEAM_PTS);
+                            int n_seam_pts = 0;
+                            int seen_bnd = 0;
+                            for(int sy = 1; sy < f_sh - 1 && n_seam_pts < MAX_SEAM_PTS; sy++) {
+                                int ro = sy * f_sw;
+                                for(int sx = 1; sx < f_sw - 1 && n_seam_pts < MAX_SEAM_PTS; sx++) {
+                                    int u = ro + sx;
+                                    if( s_both[u] == 0 || sdf_out[u] < 0.0f ) continue;
+                                    if( sdf_out[u - 1] < 0.0f || sdf_out[u + 1] < 0.0f ||
+                                        sdf_out[u - f_sw] < 0.0f || sdf_out[u + f_sw] < 0.0f ) {
+                                        if( (seen_bnd % bnd_stride) == 0 ) {
+                                            sp_x[n_seam_pts] = Math.min(px1, f_px0 + sx * f_sds + (f_sds >> 1));
+                                            sp_y[n_seam_pts] = Math.min(py1, f_py0 + sy * f_sds + (f_sds >> 1));
+                                            n_seam_pts++;
+                                        }
+                                        seen_bnd++;
+                                    }
+                                }
+                            }
+
+                            if( n_seam_pts > 0 ) {
+                                final int f_n_sp = n_seam_pts;
+                                final int pin_r = Math.min(local_r, Math.max(6, Math.round(max_local_warp * 0.70f / ds_local)));
+                                final int PR_S = 5, P_PAD_S = PR_S + 1, PW_S = 2 * P_PAD_S + 1;
+                                final int WR_S = pin_r + P_PAD_S, WW_S = 2 * WR_S + 1;
+                                final float [] pin_x = new float[f_n_sp];
+                                final float [] pin_y = new float[f_n_sp];
+                                final float [] pin_nx = new float[f_n_sp];
+                                final float [] pin_ny = new float[f_n_sp];
+                                final float [] pin_nd = new float[f_n_sp];
+                                final float [] pin_w = new float[f_n_sp];
+                                final int [] pin_type = new int[f_n_sp];
+                                final int [] pin_node = new int[f_n_sp];
+                                final float f_aff_xx_s = aff_xx, f_aff_xy_s = aff_xy, f_aff_yx_s = aff_yx, f_aff_yy_s = aff_yy;
+                                final float f_inv_xx_s = inv_xx, f_inv_xy_s = inv_xy, f_inv_yx_s = inv_yx, f_inv_yy_s = inv_yy;
+                                final float f_uc_al_s = uc_aligned, f_vc_al_s = vc_aligned;
+                                final AtomicInteger next_sp = new AtomicInteger(0);
+                                int sp_workers = (f_n_sp >= 8 && worker_pool != null) ? worker_pool_size : 1;
+
+                                runParallel(worker_pool, sp_workers, () -> {
+                                    final short [] tp_lum = new short[PW_S * PW_S];
+                                    final short [] tp_gx = new short[PW_S * PW_S];
+                                    final short [] tp_gy = new short[PW_S * PW_S];
+                                    final short [] cw_lum = new short[WW_S * WW_S];
+                                    final short [] cw_gx = new short[WW_S * WW_S];
+                                    final short [] cw_gy = new short[WW_S * WW_S];
+                                    final byte [] cw_mask = new byte[WW_S * WW_S];
+                                    final byte [] cw_imask = new byte[WW_S * WW_S];
+                                    final int [] row_scratch = new int[(WW_S - 1) * ds_local + 2];
+                                    final float [] norm_scores = new float[2 * pin_r + 1];
+                                    final float [] match_out = new float[5];
+                                    int min_b_s = WR_S * ds_local + 2;
+                                    int max_bx_s = panorama_width - WR_S * ds_local - 2;
+                                    int max_by_s = panorama_height - WR_S * ds_local - 2;
+
+                                    while( true ) {
+                                        int si = next_sp.getAndIncrement();
+                                        if( si >= f_n_sp ) break;
+                                        int gx = sp_x[si];
+                                        int gy = sp_y[si];
+                                        if( gx < min_b_s || gx >= max_bx_s || gy < min_b_s || gy >= max_by_s ) continue;
+
+                                        // Sample 13x13 tile patch using CURRENT affine + elastic mesh warp
+                                        float cur_mx = 0.0f, cur_my = 0.0f;
+                                        if( f_has_mesh ) {
+                                            float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (gx - f_mesh_px0) * f_inv_mesh_w));
+                                            float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (gy - f_mesh_py0) * f_inv_mesh_h));
+                                            int mx0 = (int) mx_f, my0 = (int) my_f;
+                                            float mxf = mx_f - mx0, myf = my_f - my0;
+                                            float imx = 1.0f - mxf, imy = 1.0f - myf;
+                                            int mi = my0 * MESH_N + mx0;
+                                            cur_mx = (f_mesh_dx[mi] * imx + f_mesh_dx[mi + 1] * mxf) * imy +
+                                                     (f_mesh_dx[mi + MESH_N] * imx + f_mesh_dx[mi + MESH_N + 1] * mxf) * myf;
+                                            cur_my = (f_mesh_dy[mi] * imx + f_mesh_dy[mi + 1] * mxf) * imy +
+                                                     (f_mesh_dy[mi + MESH_N] * imx + f_mesh_dy[mi + MESH_N + 1] * mxf) * myf;
+                                        }
+
+                                        boolean t_ok = true;
+                                        for(int py_p = -P_PAD_S; py_p <= P_PAD_S && t_ok; py_p++) {
+                                            int cpy = gy + py_p * ds_local;
+                                            float ry_p = cpy - f_vc_al_s;
+                                            int row_off = (py_p + P_PAD_S) * PW_S;
+                                            for(int px_p = -P_PAD_S; px_p <= P_PAD_S; px_p++) {
+                                                int cpx = gx + px_p * ds_local;
+                                                float rx_p = cpx - f_uc_al_s;
+                                                int spx = Math.round(uc_0 + f_inv_xx_s * rx_p + f_inv_xy_s * ry_p + cur_mx);
+                                                int spy = Math.round(vc_0 + f_inv_yx_s * rx_p + f_inv_yy_s * ry_p + cur_my);
+                                                int l = sampleProjectedTileLum(f_tile_arr, f_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                                        f_cam_f, R, f_sin_yaw, f_cos_yaw, f_sin_pitch, f_cos_pitch,
+                                                        panorama_width, panorama_height, spx, spy, 6);
+                                                if( l < 0 ) {
+                                                    t_ok = false;
+                                                    break;
+                                                }
+                                                tp_lum[row_off + px_p + P_PAD_S] = (short) l;
+                                            }
+                                        }
+                                        if( !t_ok ) continue;
+
+                                        int m_type = matchLocalStructurePatch(
+                                                tp_lum, tp_gx, tp_gy, PR_S, P_PAD_S, PW_S,
+                                                accum_slabs, rows_per_slab, panorama_width, gx, gy, ds_local, pin_r,
+                                                cw_lum, cw_gx, cw_gy, cw_mask, cw_imask, row_scratch, norm_scores,
+                                                match_out);
+                                        if( m_type == 0 ) continue;
+
+                                        int n_mx = Math.max(0, Math.min(MESH_N - 1, Math.round((gx - f_mesh_px0) * f_inv_mesh_w)));
+                                        int n_my = Math.max(0, Math.min(MESH_N - 1, Math.round((gy - f_mesh_py0) * f_inv_mesh_h)));
+                                        pin_node[si] = n_my * MESH_N + n_mx;
+
+                                        if( m_type == 2 ) {
+                                            float dx_px = match_out[0];
+                                            float dy_px = match_out[1];
+                                            float sc = match_out[2];
+                                            if( Math.hypot(dx_px, dy_px) < 0.8f ) continue;
+                                            float tot_x = cur_mx + f_inv_xx_s * (-dx_px) + f_inv_xy_s * (-dy_px);
+                                            float tot_y = cur_my + f_inv_yx_s * (-dx_px) + f_inv_yy_s * (-dy_px);
+                                            if( Math.hypot(tot_x, tot_y) <= max_local_warp ) {
+                                                pin_x[si] = tot_x;
+                                                pin_y[si] = tot_y;
+                                                pin_w[si] = 4.2f + 2.5f * Math.max(0.0f, sc - 0.55f);
+                                                pin_type[si] = 2;
+                                            }
+                                        }
+                                        else if( m_type == 1 ) {
+                                            float nx_c = match_out[0];
+                                            float ny_c = match_out[1];
+                                            float d_px = match_out[2];
+                                            float sc = match_out[3];
+                                            if( Math.abs(d_px) < 0.8f ) continue;
+                                            float mx_n = f_aff_xx_s * nx_c + f_aff_yx_s * ny_c;
+                                            float my_n = f_aff_xy_s * nx_c + f_aff_yy_s * ny_c;
+                                            float m_len = (float) Math.hypot(mx_n, my_n);
+                                            if( m_len > 1.0e-3f ) {
+                                                float ux = mx_n / m_len, uy = my_n / m_len;
+                                                float tot_nd = (ux * cur_mx + uy * cur_my) + (-d_px / m_len);
+                                                if( Math.abs(tot_nd) <= max_local_warp ) {
+                                                    pin_nx[si] = ux;
+                                                    pin_ny[si] = uy;
+                                                    pin_nd[si] = tot_nd;
+                                                    pin_w[si] = 4.5f + 2.5f * Math.max(0.0f, sc - 0.58f);
+                                                    pin_type[si] = 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+
+                                int n_pinned = 0;
+                                for(int si = 0; si < f_n_sp; si++) {
+                                    if( pin_type[si] == 0 ) continue;
+                                    int ni = pin_node[si];
+                                    if( pin_type[si] == 2 ) {
+                                        mesh_obs_x[ni] = pin_x[si];
+                                        mesh_obs_y[ni] = pin_y[si];
+                                        mesh_obs_w2d[ni] = Math.max(mesh_obs_w2d[ni], pin_w[si]);
+                                        n_pinned++;
+                                    }
+                                    else if( pin_type[si] == 1 ) {
+                                        mesh_obs_nx[ni] = pin_nx[si];
+                                        mesh_obs_ny[ni] = pin_ny[si];
+                                        mesh_obs_nd[ni] = pin_nd[si];
+                                        mesh_obs_w1d[ni] = Math.max(mesh_obs_w1d[ni], pin_w[si]);
+                                        n_pinned++;
+                                    }
+                                }
+                                if( n_pinned > 0 ) {
+                                    has_mesh = solveAnisotropicElasticMesh(
+                                            MESH_N, mesh_obs_x, mesh_obs_y, mesh_obs_w2d,
+                                            mesh_obs_nx, mesh_obs_ny, mesh_obs_nd, mesh_obs_w1d,
+                                            mesh_cell_w, mesh_cell_h, max_local_warp, mesh_smooth_w, mesh_damp_w,
+                                            mesh_dx, mesh_dy);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Multi-Core Render Tile i using Content-Aware Graph-Cut Seam (or Voronoi fallback) + Fast Packed-RB Bilinear Resampling
+            final boolean f_has_mesh_render = has_mesh;
+            final boolean f_has_seam_sdf = has_seam_sdf;
+            final float [] f_seam_sdf = seam_sdf_arr;
+            final int f_seam_sw = seam_sw, f_seam_sh = seam_sh;
+            final float f_inv_seam_ds = 1.0f / Math.max(1, seam_ds);
+
             final int n_tasks = (total_rows >= 32 && worker_pool != null) ? worker_pool_size : 1;
-            final int row_w = px1 - f_px0 + 1;
             final float skip_margin = seam_half_width + q_to_dist;
             final int f_py1 = py1;
             final AtomicInteger next_py = new AtomicInteger(py0);
@@ -5401,8 +6462,8 @@ public class PanoramaProcessor {
                         for(int py = y_start; py <= y_end; py++) {
                             float ry = py - vc_aligned;
                             float ry_sq = ry * ry;
-                            float row_src_px_base = uc_0 + inv_b * ry;
-                            float row_src_py_base = vc_0 + inv_a * ry;
+                            float row_src_px_base = uc_0 + inv_xy * ry;
+                            float row_src_py_base = vc_0 + inv_yy * ry;
 
                             int slab_idx = py / rows_per_slab;
                             if( slab_idx != cur_slab_idx ) {
@@ -5417,7 +6478,7 @@ public class PanoramaProcessor {
                             int my_0 = 0;
                             float my_frac = 0.0f;
                             float imy = 1.0f;
-                            if( f_has_mesh ) {
+                            if( f_has_mesh_render ) {
                                 float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (py - f_mesh_py0) * f_inv_mesh_h));
                                 my_0 = (int) my_f;
                                 my_frac = my_f - my_0;
@@ -5433,6 +6494,18 @@ public class PanoramaProcessor {
                                 igy = 1.0f - gy_frac;
                             }
 
+                            int sy_0 = 0, sy_1 = 0;
+                            float sy_frac = 0.0f, isy_s = 1.0f;
+                            if( f_has_seam_sdf ) {
+                                float sy_f = (py - f_py0) * f_inv_seam_ds - 0.5f;
+                                if( sy_f < 0.0f ) sy_f = 0.0f;
+                                else if( sy_f > f_seam_sh - 1.001f ) sy_f = f_seam_sh - 1.001f;
+                                sy_0 = (int) sy_f;
+                                sy_1 = Math.min(f_seam_sh - 1, sy_0 + 1);
+                                sy_frac = sy_f - sy_0;
+                                isy_s = 1.0f - sy_frac;
+                            }
+
                             for(int rx_idx = 0; rx_idx < row_w; rx_idx++) {
                                 int px = f_px0 + rx_idx;
                                 float rx = px - uc_aligned;
@@ -5441,19 +6514,38 @@ public class PanoramaProcessor {
                                 int pk = canvas_row[rx_idx];
                                 int q_old = pk >>> 24;
                                 float dist_old_f = 0.0f;
+                                float seam_delta = 0.0f;
                                 if( q_old != 0 ) {
                                     dist_old_f = (q_old - 1) * q_to_dist;
-                                    // Fast squared-distance Voronoi skip before Math.sqrt() or projection
-                                    float skip_lim = dist_old_f + skip_margin;
-                                    if( dist_new_sq >= skip_lim * skip_lim ) {
-                                        continue;
+                                    if( f_has_seam_sdf ) {
+                                        float sx_f = rx_idx * f_inv_seam_ds - 0.5f;
+                                        if( sx_f < 0.0f ) sx_f = 0.0f;
+                                        else if( sx_f > f_seam_sw - 1.001f ) sx_f = f_seam_sw - 1.001f;
+                                        int sx_0 = (int) sx_f;
+                                        int sx_1 = Math.min(f_seam_sw - 1, sx_0 + 1);
+                                        float sx_frac = sx_f - sx_0;
+                                        float isx_s = 1.0f - sx_frac;
+                                        int r0_s = sy_0 * f_seam_sw;
+                                        int r1_s = sy_1 * f_seam_sw;
+                                        seam_delta = (f_seam_sdf[r0_s + sx_0] * isx_s + f_seam_sdf[r0_s + sx_1] * sx_frac) * isy_s +
+                                                     (f_seam_sdf[r1_s + sx_0] * isx_s + f_seam_sdf[r1_s + sx_1] * sx_frac) * sy_frac;
+                                        if( seam_delta <= -seam_half_width ) {
+                                            continue;
+                                        }
+                                    }
+                                    else {
+                                        // Fast squared-distance Voronoi skip before Math.sqrt() or projection
+                                        float skip_lim = dist_old_f + skip_margin;
+                                        if( dist_new_sq >= skip_lim * skip_lim ) {
+                                            continue;
+                                        }
                                     }
                                 }
 
-                                float src_px = row_src_px_base + inv_a * rx;
-                                float src_py = row_src_py_base - inv_b * rx;
+                                float src_px = row_src_px_base + inv_xx * rx;
+                                float src_py = row_src_py_base + inv_yx * rx;
 
-                                if( f_has_mesh ) {
+                                if( f_has_mesh_render ) {
                                     float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - f_mesh_px0) * f_inv_mesh_w));
                                     int mx_0 = (int) mx_f;
                                     float mx_frac = mx_f - mx_0;
@@ -5544,21 +6636,32 @@ public class PanoramaProcessor {
                                     }
                                 }
 
-                                float dist_new_f = (float) Math.sqrt(dist_new_sq);
+                                float dist_eff_f = (float) Math.sqrt(dist_new_sq);
+                                float edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
+                                if( wide_border_pen > 0.0f ) {
+                                    float border_frac = (edge_dist < wide_edge_margin) ? (1.0f - edge_dist * inv_wide_edge_margin) : 0.0f;
+                                    float nx_r = (bx - half_bw) * inv_half_bw;
+                                    float ny_r = (by - half_bh) * inv_half_bh;
+                                    float r_sq = nx_r * nx_r + ny_r * ny_r;
+                                    float corner_frac = (r_sq > 0.72f) ? Math.min(1.0f, (r_sq - 0.72f) * (1.0f / 1.15f)) : 0.0f;
+                                    float pen_frac = Math.max(border_frac, corner_frac);
+                                    if( pen_frac > 0.0f ) {
+                                        dist_eff_f += wide_border_pen * pen_frac * pen_frac;
+                                    }
+                                }
 
                                 if( q_old == 0 ) {
-                                    int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                    int q_new = encodeVoronoiDistQ(dist_eff_f, dist_to_q, px, py);
                                     canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
                                     row_dirty = true;
                                 }
                                 else {
-                                    float delta = dist_old_f - dist_new_f;
+                                    float delta = f_has_seam_sdf ? seam_delta : (dist_old_f - dist_eff_f);
                                     if( delta <= -seam_half_width ) continue;
-                                    float edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
                                     float edge_guard = (edge_dist < edge_feather_px) ? (edge_dist * inv_edge_feather) : 1.0f;
 
                                     if( delta >= seam_half_width && edge_guard >= 0.999f ) {
-                                        int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                        int q_new = encodeVoronoiDistQ(dist_eff_f, dist_to_q, px, py);
                                         canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
                                         row_dirty = true;
                                     }
@@ -5567,11 +6670,13 @@ public class PanoramaProcessor {
                                         int g_old = (pk >>> 8) & 0xFF;
                                         int b_old = pk & 0xFF;
 
-                                        float t = (delta >= seam_half_width) ? 1.0f : ((delta + seam_half_width) * inv_seam_2hw);
+                                        float t = (delta >= seam_half_width)
+                                                ? 1.0f
+                                                : ((delta + seam_half_width) * inv_seam_2hw);
                                         int cdiff = Math.abs(cr - r_old) + Math.abs(cg - g_old) + Math.abs(cb - b_old);
-                                        // Only steepen seam for true moving-object/structural mismatches, never for gentle exposure/sky transitions
-                                        if( cdiff > 65 && t < 1.0f ) {
-                                            float steep = 1.0f + (cdiff - 65) * (1.0f / 75.0f);
+                                        // Only steepen seam for extreme moving-object mismatches; keep warped architectural lines silky smooth
+                                        if( cdiff > 120 && t < 1.0f ) {
+                                            float steep = 1.0f + (cdiff - 120) * (1.0f / 120.0f);
                                             t = Math.max(0.0f, Math.min(1.0f, 0.5f + (t - 0.5f) * steep));
                                         }
                                         float alpha = t * t * (3.0f - 2.0f * t) * edge_guard;
@@ -5581,7 +6686,7 @@ public class PanoramaProcessor {
                                         int out_r = r_old + (((cr - r_old) * ia) >> 8);
                                         int out_g = g_old + (((cg - g_old) * ia) >> 8);
                                         int out_b = b_old + (((cb - b_old) * ia) >> 8);
-                                        int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                        int q_new = encodeVoronoiDistQ(dist_eff_f, dist_to_q, px, py);
                                         int out_q = (ia >= 128) ? Math.min(q_old, q_new) : q_old;
 
                                         canvas_row[rx_idx] = (out_q << 24) | (out_r << 16) | (out_g << 8) | out_b;
@@ -5764,6 +6869,13 @@ public class PanoramaProcessor {
         return final_panorama;
         }
         finally {
+            for(int ti = 0; ti < tile_matrices.length; ti++) {
+                try {
+                    source.releaseTile(ti);
+                }
+                catch(Throwable ignored) {
+                }
+            }
             if( worker_pool != null ) {
                 worker_pool.shutdownNow();
             }
@@ -5783,10 +6895,711 @@ public class PanoramaProcessor {
         }
     }
 
-    // Precomputed Gaussian range LUTs (0..256 scale) for gentle, detail-preserving YCbCr denoising
-    private static final int [] DENOISE_LUT_LUMA_Y = buildGaussianLut(9.0);
-    private static final int [] DENOISE_LUT_CHROMA_Y = buildGaussianLut(18.0);
-    private static final int [] DENOISE_LUT_CHROMA_C = buildGaussianLut(36.0);
+    /** Solves a confidence-weighted 6-DOF 2D Affine transform around (uc_0, vc_0) from well-spread 2D inliers,
+     *  rejecting collinear configurations, excessive scale/anisotropy/rotation, or fits that do not strictly
+     *  improve weighted RMS residual over the baseline 4-DOF similarity model.
+     *  Writes {@code [aff_xx, aff_xy, aff_yx, aff_yy, tx, ty]} into {@code out6} and returns {@code true} on success.
+     */
+    public static boolean fitBoundedAffine2D(
+            float [] anc_tx, float [] anc_ty, float [] anc_cx, float [] anc_cy, float [] anc_w,
+            boolean [] inlier_flags, int n_anc,
+            float uc_0, float vc_0,
+            float base_xx, float base_xy, float base_yx, float base_yy, float base_tx, float base_ty,
+            float min_pair_dist_sq, float max_scale_dev, float max_aniso_dev, float max_rot_rad,
+            float [] out6) {
+        double mean_tx = 0.0, mean_ty = 0.0, mean_cx = 0.0, mean_cy = 0.0, w_tot = 0.0;
+        int cnt = 0;
+        for(int k = 0; k < n_anc; k++) {
+            if( !inlier_flags[k] ) continue;
+            double wk = anc_w[k];
+            mean_tx += wk * (anc_tx[k] - uc_0);
+            mean_ty += wk * (anc_ty[k] - vc_0);
+            mean_cx += wk * (anc_cx[k] - uc_0);
+            mean_cy += wk * (anc_cy[k] - vc_0);
+            w_tot += wk;
+            cnt++;
+        }
+        if( cnt < 6 || w_tot <= 0.0 ) {
+            return false;
+        }
+        mean_tx /= w_tot;
+        mean_ty /= w_tot;
+        mean_cx /= w_tot;
+        mean_cy /= w_tot;
+
+        double s_xx = 0.0, s_yy = 0.0, s_xy = 0.0;
+        double c_xx = 0.0, c_yx = 0.0, c_xy = 0.0, c_yy = 0.0;
+        double base_err_sq = 0.0;
+        for(int k = 0; k < n_anc; k++) {
+            if( !inlier_flags[k] ) continue;
+            double wk = anc_w[k];
+            double kx = anc_tx[k] - uc_0;
+            double ky = anc_ty[k] - vc_0;
+            double cx = anc_cx[k] - uc_0;
+            double cy = anc_cy[k] - vc_0;
+
+            double bex = (base_xx * kx + base_xy * ky + base_tx) - cx;
+            double bey = (base_yx * kx + base_yy * ky + base_ty) - cy;
+            base_err_sq += wk * (bex * bex + bey * bey);
+
+            double ptx = kx - mean_tx;
+            double pty = ky - mean_ty;
+            double pcx = cx - mean_cx;
+            double pcy = cy - mean_cy;
+            s_xx += wk * ptx * ptx;
+            s_yy += wk * pty * pty;
+            s_xy += wk * ptx * pty;
+            c_xx += wk * ptx * pcx;
+            c_yx += wk * pty * pcx;
+            c_xy += wk * ptx * pcy;
+            c_yy += wk * pty * pcy;
+        }
+
+        double trace = s_xx + s_yy;
+        double det_cov = s_xx * s_yy - s_xy * s_xy;
+        // Require non-collinear 2D anchor spread (condition ratio bounded)
+        if( trace <= min_pair_dist_sq * w_tot * 0.25 || det_cov <= 0.08 * trace * trace ) {
+            return false;
+        }
+
+        double a = (s_yy * c_xx - s_xy * c_yx) / det_cov;
+        double b = (-s_xy * c_xx + s_xx * c_yx) / det_cov;
+        double c = (s_yy * c_xy - s_xy * c_yy) / det_cov;
+        double d = (-s_xy * c_xy + s_xx * c_yy) / det_cov;
+
+        double det_a = a * d - b * c;
+        if( det_a <= 0.0 ) {
+            return false;
+        }
+
+        // Exact 2x2 singular values via p = s_max + s_min, q = s_max - s_min
+        double p = Math.hypot(a + d, b - c);
+        double q = Math.hypot(a - d, b + c);
+        double s_max = 0.5 * (p + q);
+        double s_min = 0.5 * (p - q);
+        double rot = Math.atan2(c - b, a + d);
+
+        if( s_min < (1.0 - max_scale_dev) || s_max > (1.0 + max_scale_dev) ||
+            (s_min > 1.0e-4 && (s_max / s_min) > (1.0 + max_aniso_dev)) ||
+            Math.abs(rot) > max_rot_rad ) {
+            return false;
+        }
+
+        double tx = mean_cx - (a * mean_tx + b * mean_ty);
+        double ty = mean_cy - (c * mean_tx + d * mean_ty);
+
+        // Require measurable residual improvement over 4-DOF similarity to avoid overfitting noise
+        double aff_err_sq = 0.0;
+        for(int k = 0; k < n_anc; k++) {
+            if( !inlier_flags[k] ) continue;
+            double wk = anc_w[k];
+            double kx = anc_tx[k] - uc_0;
+            double ky = anc_ty[k] - vc_0;
+            double ex = (a * kx + b * ky + tx) - (anc_cx[k] - uc_0);
+            double ey = (c * kx + d * ky + ty) - (anc_cy[k] - vc_0);
+            aff_err_sq += wk * (ex * ex + ey * ey);
+        }
+        if( aff_err_sq >= base_err_sq * 0.96 ) {
+            return false;
+        }
+
+        out6[0] = (float) a;
+        out6[1] = (float) b;
+        out6[2] = (float) c;
+        out6[3] = (float) d;
+        out6[4] = (float) tx;
+        out6[5] = (float) ty;
+        return true;
+    }
+
+    /** Solves a smooth 2D anisotropic elastic warp mesh combining:
+     *   - 2D point constraints (corners, paintings, room features),
+     *   - 1D normal-flow constraints (wooden ceiling beams, painting sides, moldings — constrained strictly
+     *     perpendicular to the edge so straight lines snap flush without aperture drift),
+     *   - Laplacian smoothness (keeps straight architectural lines straight),
+     *   - 2-pass IRLS Huber outlier rejection (ignores moving people / isolated false matches), and
+     *   - Jacobian fold-over clamping (guarantees strictly invertible warp with zero pinching).
+     */
+    public static boolean solveAnisotropicElasticMesh(
+            int mesh_n,
+            float [] obs_x, float [] obs_y, float [] obs_w2d,
+            float [] obs_nx, float [] obs_ny, float [] obs_nd, float [] obs_w1d,
+            float cell_w, float cell_h, float max_warp,
+            float smooth_w, float damp_w,
+            float [] out_dx, float [] out_dy) {
+        final int n_tot = mesh_n * mesh_n;
+        int n_obs = 0;
+        for(int k = 0; k < n_tot; k++) {
+            if( obs_w2d[k] > 0.0f || obs_w1d[k] > 0.0f ) {
+                n_obs++;
+            }
+        }
+        if( n_obs < 2 ) {
+            return false;
+        }
+
+        Arrays.fill(out_dx, 0.0f);
+        Arrays.fill(out_dy, 0.0f);
+        float [] irls_scale = new float[n_tot];
+        Arrays.fill(irls_scale, 1.0f);
+        final float diag_w = 0.25f * smooth_w;
+        final float huber = Math.max(4.5f, 0.20f * max_warp);
+
+        for(int pass = 0; pass < 2; pass++) {
+            final int n_iters = 64;
+            for(int iter = 0; iter < n_iters; iter++) {
+                float omega = (iter < n_iters - 8) ? 1.55f : 1.0f;
+                for(int my = 0; my < mesh_n; my++) {
+                    int ro = my * mesh_n;
+                    for(int mx = 0; mx < mesh_n; mx++) {
+                        int idx = ro + mx;
+                        float w2 = obs_w2d[idx] * irls_scale[idx];
+                        float w1 = obs_w1d[idx] * irls_scale[idx];
+                        float local_damp = (w2 > 0.0f || w1 > 0.0f) ? (0.12f * damp_w) : damp_w;
+
+                        float axx = local_damp;
+                        float axy = 0.0f;
+                        float ayy = local_damp;
+                        float bx = 0.0f;
+                        float by = 0.0f;
+
+                        if( w2 > 0.0f ) {
+                            axx += w2;
+                            ayy += w2;
+                            bx += w2 * obs_x[idx];
+                            by += w2 * obs_y[idx];
+                        }
+                        if( w1 > 0.0f ) {
+                            float nx = obs_nx[idx];
+                            float ny = obs_ny[idx];
+                            float nd = obs_nd[idx];
+                            axx += w1 * nx * nx;
+                            axy += w1 * nx * ny;
+                            ayy += w1 * ny * ny;
+                            bx += w1 * nd * nx;
+                            by += w1 * nd * ny;
+                        }
+
+                        if( mx > 0 ) {
+                            int nb = idx - 1;
+                            axx += smooth_w; ayy += smooth_w;
+                            bx += smooth_w * out_dx[nb]; by += smooth_w * out_dy[nb];
+                        }
+                        if( mx + 1 < mesh_n ) {
+                            int nb = idx + 1;
+                            axx += smooth_w; ayy += smooth_w;
+                            bx += smooth_w * out_dx[nb]; by += smooth_w * out_dy[nb];
+                        }
+                        if( my > 0 ) {
+                            int nb = idx - mesh_n;
+                            axx += smooth_w; ayy += smooth_w;
+                            bx += smooth_w * out_dx[nb]; by += smooth_w * out_dy[nb];
+                        }
+                        if( my + 1 < mesh_n ) {
+                            int nb = idx + mesh_n;
+                            axx += smooth_w; ayy += smooth_w;
+                            bx += smooth_w * out_dx[nb]; by += smooth_w * out_dy[nb];
+                        }
+                        if( mx > 0 && my > 0 ) {
+                            int nb = idx - mesh_n - 1;
+                            axx += diag_w; ayy += diag_w;
+                            bx += diag_w * out_dx[nb]; by += diag_w * out_dy[nb];
+                        }
+                        if( mx + 1 < mesh_n && my > 0 ) {
+                            int nb = idx - mesh_n + 1;
+                            axx += diag_w; ayy += diag_w;
+                            bx += diag_w * out_dx[nb]; by += diag_w * out_dy[nb];
+                        }
+                        if( mx > 0 && my + 1 < mesh_n ) {
+                            int nb = idx + mesh_n - 1;
+                            axx += diag_w; ayy += diag_w;
+                            bx += diag_w * out_dx[nb]; by += diag_w * out_dy[nb];
+                        }
+                        if( mx + 1 < mesh_n && my + 1 < mesh_n ) {
+                            int nb = idx + mesh_n + 1;
+                            axx += diag_w; ayy += diag_w;
+                            bx += diag_w * out_dx[nb]; by += diag_w * out_dy[nb];
+                        }
+
+                        float det = axx * ayy - axy * axy;
+                        if( det > 1.0e-8f ) {
+                            float inv_d = 1.0f / det;
+                            float target_x = (ayy * bx - axy * by) * inv_d;
+                            float target_y = (axx * by - axy * bx) * inv_d;
+                            float nx_v = out_dx[idx] + omega * (target_x - out_dx[idx]);
+                            float ny_v = out_dy[idx] + omega * (target_y - out_dy[idx]);
+                            out_dx[idx] = Math.max(-max_warp, Math.min(max_warp, nx_v));
+                            out_dy[idx] = Math.max(-max_warp, Math.min(max_warp, ny_v));
+                        }
+                    }
+                }
+            }
+
+            if( pass == 0 ) {
+                // Reweight inconsistent outliers (e.g. moving people or false repeat matches) via squared Huber decay,
+                // while protecting high-priority seam-pinned beam/painting constraints (w >= 3.5) from over-damping
+                for(int k = 0; k < n_tot; k++) {
+                    if( obs_w2d[k] > 0.0f ) {
+                        float err = (float) Math.hypot(out_dx[k] - obs_x[k], out_dy[k] - obs_y[k]);
+                        if( err > huber ) {
+                            float r = huber / err;
+                            float floor_w = (obs_w2d[k] >= 3.5f) ? 0.45f : 0.0f;
+                            irls_scale[k] = Math.max(floor_w, r * r);
+                        }
+                    }
+                    else if( obs_w1d[k] > 0.0f ) {
+                        float err = Math.abs(obs_nx[k] * out_dx[k] + obs_ny[k] * out_dy[k] - obs_nd[k]);
+                        if( err > huber ) {
+                            float r = huber / err;
+                            float floor_w = (obs_w1d[k] >= 3.5f) ? 0.45f : 0.0f;
+                            irls_scale[k] = Math.max(floor_w, r * r);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Jacobian fold-over guard: clamp adjacent-node warp gradient so mesh stays strictly invertible (det > 0)
+        final float max_step_x = Math.max(2.0f, 0.42f * cell_w);
+        final float max_step_y = Math.max(2.0f, 0.42f * cell_h);
+        for(int sweep = 0; sweep < 16; sweep++) {
+            boolean any_clamped = false;
+            for(int my = 0; my < mesh_n; my++) {
+                int ro = my * mesh_n;
+                for(int mx = 0; mx < mesh_n - 1; mx++) {
+                    int a = ro + mx, b = a + 1;
+                    float dx = out_dx[b] - out_dx[a];
+                    if( dx > max_step_x ) {
+                        float corr = 0.5f * (dx - max_step_x);
+                        out_dx[a] += corr; out_dx[b] -= corr;
+                        any_clamped = true;
+                    }
+                    else if( dx < -max_step_x ) {
+                        float corr = 0.5f * (-max_step_x - dx);
+                        out_dx[a] -= corr; out_dx[b] += corr;
+                        any_clamped = true;
+                    }
+                    float dy = out_dy[b] - out_dy[a];
+                    if( dy > max_step_x ) {
+                        float corr = 0.5f * (dy - max_step_x);
+                        out_dy[a] += corr; out_dy[b] -= corr;
+                        any_clamped = true;
+                    }
+                    else if( dy < -max_step_x ) {
+                        float corr = 0.5f * (-max_step_x - dy);
+                        out_dy[a] -= corr; out_dy[b] += corr;
+                        any_clamped = true;
+                    }
+                }
+            }
+            for(int my = 0; my < mesh_n - 1; my++) {
+                int ro = my * mesh_n;
+                for(int mx = 0; mx < mesh_n; mx++) {
+                    int a = ro + mx, b = a + mesh_n;
+                    float dx = out_dx[b] - out_dx[a];
+                    if( dx > max_step_y ) {
+                        float corr = 0.5f * (dx - max_step_y);
+                        out_dx[a] += corr; out_dx[b] -= corr;
+                        any_clamped = true;
+                    }
+                    else if( dx < -max_step_y ) {
+                        float corr = 0.5f * (-max_step_y - dx);
+                        out_dx[a] -= corr; out_dx[b] += corr;
+                        any_clamped = true;
+                    }
+                    float dy = out_dy[b] - out_dy[a];
+                    if( dy > max_step_y ) {
+                        float corr = 0.5f * (dy - max_step_y);
+                        out_dy[a] += corr; out_dy[b] -= corr;
+                        any_clamped = true;
+                    }
+                    else if( dy < -max_step_y ) {
+                        float corr = 0.5f * (-max_step_y - dy);
+                        out_dy[a] -= corr; out_dy[b] += corr;
+                        any_clamped = true;
+                    }
+                }
+            }
+            if( !any_clamped ) break;
+        }
+        return true;
+    }
+
+    /** Computes an exact 2D Graph-Cut (Dinic Max-Flow / Min-Cut) optimal minimum-energy seam over
+     *  an arbitrary 2D overlap region (L-shaped corners, island obstacles, moving people, beams)
+     *  and converts the resulting optimal partition into a smooth signed distance field (in canvas pixels).
+     *  Positive {@code out_sdf} = new tile wins; negative {@code out_sdf} = existing canvas wins.
+     */
+    public static boolean computeGraphCutSeamSdf(
+            int sw, int sh, float seam_ds,
+            byte [] cell_state, float [] seam_cost, float [] geo_bias,
+            float [] out_sdf) {
+        final int n_cells = sw * sh;
+        if( sw < 3 || sh < 3 || cell_state.length < n_cells || out_sdf.length < n_cells ) {
+            return false;
+        }
+        boolean has_src = false, has_snk = false, has_corridor = false;
+        for(int u = 0; u < n_cells; u++) {
+            byte st = cell_state[u];
+            if( st == 1 ) has_src = true;
+            else if( st == 2 ) has_snk = true;
+            else if( st == 3 ) has_corridor = true;
+        }
+        if( !has_src || !has_snk || !has_corridor ) {
+            return false;
+        }
+
+        final int SRC = n_cells;
+        final int SNK = n_cells + 1;
+        final int V = n_cells + 2;
+        final int INF = 1_000_000_000;
+        final int max_edges = 6 * n_cells + 16;
+
+        final int [] head = new int[V];
+        Arrays.fill(head, -1);
+        final int [] e_to = new int[max_edges];
+        final int [] e_cap = new int[max_edges];
+        final int [] e_next = new int[max_edges];
+        int e_cnt = 0;
+
+        // Add terminal (SRC/SNK) edges: hard boundaries get INF, corridor cells get gentle geometric tie-breaker
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                byte st = cell_state[u];
+                if( st == 0 ) continue;
+                if( st == 1 || st == 2 ) {
+                    boolean touches_active =
+                            (sx > 0 && cell_state[u - 1] != 0 && cell_state[u - 1] != st) ||
+                            (sx + 1 < sw && cell_state[u + 1] != 0 && cell_state[u + 1] != st) ||
+                            (sy > 0 && cell_state[u - sw] != 0 && cell_state[u - sw] != st) ||
+                            (sy + 1 < sh && cell_state[u + sw] != 0 && cell_state[u + sw] != st);
+                    if( !touches_active ) continue;
+                    int from = (st == 1) ? SRC : u;
+                    int to = (st == 1) ? u : SNK;
+                    e_to[e_cnt] = to; e_cap[e_cnt] = INF; e_next[e_cnt] = head[from]; head[from] = e_cnt++;
+                    e_to[e_cnt] = from; e_cap[e_cnt] = 0; e_next[e_cnt] = head[to]; head[to] = e_cnt++;
+                }
+                else if( st == 3 ) {
+                    int ub = Math.round(geo_bias[u]);
+                    if( ub < 0 ) {
+                        int cap = Math.min(20, -ub);
+                        e_to[e_cnt] = u; e_cap[e_cnt] = cap; e_next[e_cnt] = head[SRC]; head[SRC] = e_cnt++;
+                        e_to[e_cnt] = SRC; e_cap[e_cnt] = 0; e_next[e_cnt] = head[u]; head[u] = e_cnt++;
+                    }
+                    else if( ub > 0 ) {
+                        int cap = Math.min(20, ub);
+                        e_to[e_cnt] = SNK; e_cap[e_cnt] = cap; e_next[e_cnt] = head[u]; head[u] = e_cnt++;
+                        e_to[e_cnt] = u; e_cap[e_cnt] = 0; e_next[e_cnt] = head[SNK]; head[SNK] = e_cnt++;
+                    }
+                }
+            }
+        }
+
+        // Add undirected 4-neighbor seam cut edges (symmetric pair of reverse half-edges -> half memory!)
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                byte su = cell_state[u];
+                if( su == 0 ) continue;
+                if( sx + 1 < sw ) {
+                    int v = u + 1;
+                    byte sv = cell_state[v];
+                    if( sv != 0 && (su == 3 || sv == 3 || su != sv) ) {
+                        int w_e = 18 + Math.round(0.5f * (seam_cost[u] + seam_cost[v]));
+                        if( w_e > 20000 ) w_e = 20000;
+                        e_to[e_cnt] = v; e_cap[e_cnt] = w_e; e_next[e_cnt] = head[u]; head[u] = e_cnt++;
+                        e_to[e_cnt] = u; e_cap[e_cnt] = w_e; e_next[e_cnt] = head[v]; head[v] = e_cnt++;
+                    }
+                }
+                if( sy + 1 < sh ) {
+                    int v = u + sw;
+                    byte sv = cell_state[v];
+                    if( sv != 0 && (su == 3 || sv == 3 || su != sv) ) {
+                        int w_e = 18 + Math.round(0.5f * (seam_cost[u] + seam_cost[v]));
+                        if( w_e > 20000 ) w_e = 20000;
+                        e_to[e_cnt] = v; e_cap[e_cnt] = w_e; e_next[e_cnt] = head[u]; head[u] = e_cnt++;
+                        e_to[e_cnt] = u; e_cap[e_cnt] = w_e; e_next[e_cnt] = head[v]; head[v] = e_cnt++;
+                    }
+                }
+            }
+        }
+
+        // Stackless (iterative) Dinic Max-Flow so StackOverflowError is impossible on any grid size
+        final int [] level = new int[V];
+        final int [] queue = new int[V];
+        final int [] cur = new int[V];
+        final int [] st_node = new int[V];
+        final int [] st_edge = new int[V];
+
+        for(int round = 0; round < 256; round++) {
+            Arrays.fill(level, -1);
+            int qh = 0, qt = 0;
+            level[SRC] = 0;
+            queue[qt++] = SRC;
+            while( qh < qt && level[SNK] < 0 ) {
+                int u = queue[qh++];
+                int next_lvl = level[u] + 1;
+                for(int e = head[u]; e != -1; e = e_next[e]) {
+                    if( e_cap[e] > 0 ) {
+                        int v = e_to[e];
+                        if( level[v] < 0 ) {
+                            level[v] = next_lvl;
+                            queue[qt++] = v;
+                        }
+                    }
+                }
+            }
+            if( level[SNK] < 0 ) {
+                break; // Exact min-cut reached!
+            }
+
+            System.arraycopy(head, 0, cur, 0, V);
+            while( true ) {
+                int top = 0;
+                st_node[0] = SRC;
+                st_edge[0] = -1;
+                boolean found = false;
+                while( top >= 0 ) {
+                    int u = st_node[top];
+                    if( u == SNK ) {
+                        found = true;
+                        break;
+                    }
+                    int e = cur[u];
+                    while( e != -1 ) {
+                        int v = e_to[e];
+                        if( e_cap[e] > 0 && level[v] == level[u] + 1 ) {
+                            break;
+                        }
+                        e = e_next[e];
+                    }
+                    cur[u] = e;
+                    if( e != -1 ) {
+                        top++;
+                        st_node[top] = e_to[e];
+                        st_edge[top] = e;
+                    }
+                    else {
+                        level[u] = -1; // dead-end prune
+                        top--;
+                    }
+                }
+                if( !found ) {
+                    break;
+                }
+                int bottleneck = INF;
+                for(int k = 1; k <= top; k++) {
+                    int cap = e_cap[st_edge[k]];
+                    if( cap < bottleneck ) bottleneck = cap;
+                }
+                for(int k = 1; k <= top; k++) {
+                    int e = st_edge[k];
+                    e_cap[e] -= bottleneck;
+                    e_cap[e ^ 1] += bottleneck;
+                }
+            }
+        }
+
+        // Extract exact min-cut partition via final residual BFS from SRC
+        final byte [] owner = new byte[n_cells]; // 0 = canvas, 1 = tile, -1 = empty
+        Arrays.fill(owner, (byte) 1);
+        Arrays.fill(level, 0);
+        int qh = 0, qt = 0;
+        level[SRC] = 1;
+        queue[qt++] = SRC;
+        while( qh < qt ) {
+            int u = queue[qh++];
+            if( u < n_cells ) {
+                owner[u] = 0;
+            }
+            for(int e = head[u]; e != -1; e = e_next[e]) {
+                if( e_cap[e] > 0 ) {
+                    int v = e_to[e];
+                    if( level[v] == 0 ) {
+                        level[v] = 1;
+                        queue[qt++] = v;
+                    }
+                }
+            }
+        }
+        for(int u = 0; u < n_cells; u++) {
+            byte st = cell_state[u];
+            if( st == 0 ) owner[u] = -1;
+            else if( st == 1 ) owner[u] = 0;
+            else if( st == 2 ) owner[u] = 1;
+        }
+
+        // 2-pass Chamfer Euclidean Distance Transform -> smooth signed pixel distance from optimal seam
+        final float HUGE_D = 1.0e5f;
+        final float [] dist = new float[n_cells];
+        final float half_step = 0.5f * seam_ds;
+        final float ortho_step = seam_ds;
+        final float diag_step = 1.4142135f * seam_ds;
+        boolean any_boundary = false;
+
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                byte o = owner[u];
+                if( o < 0 ) {
+                    dist[u] = HUGE_D;
+                    continue;
+                }
+                boolean is_bnd =
+                        (sx > 0 && owner[u - 1] >= 0 && owner[u - 1] != o) ||
+                        (sx + 1 < sw && owner[u + 1] >= 0 && owner[u + 1] != o) ||
+                        (sy > 0 && owner[u - sw] >= 0 && owner[u - sw] != o) ||
+                        (sy + 1 < sh && owner[u + sw] >= 0 && owner[u + sw] != o);
+                if( is_bnd ) {
+                    dist[u] = half_step;
+                    any_boundary = true;
+                }
+                else {
+                    dist[u] = HUGE_D;
+                }
+            }
+        }
+        if( !any_boundary ) {
+            return false;
+        }
+
+        // Forward Chamfer sweep
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                if( owner[u] < 0 ) continue;
+                float d = dist[u];
+                if( sx > 0 ) {
+                    float c = dist[u - 1] + ortho_step;
+                    if( c < d ) d = c;
+                }
+                if( sy > 0 ) {
+                    float c = dist[u - sw] + ortho_step;
+                    if( c < d ) d = c;
+                    if( sx > 0 ) {
+                        float cd = dist[u - sw - 1] + diag_step;
+                        if( cd < d ) d = cd;
+                    }
+                    if( sx + 1 < sw ) {
+                        float cd = dist[u - sw + 1] + diag_step;
+                        if( cd < d ) d = cd;
+                    }
+                }
+                dist[u] = d;
+            }
+        }
+        // Backward Chamfer sweep
+        for(int sy = sh - 1; sy >= 0; sy--) {
+            int ro = sy * sw;
+            for(int sx = sw - 1; sx >= 0; sx--) {
+                int u = ro + sx;
+                if( owner[u] < 0 ) continue;
+                float d = dist[u];
+                if( sx + 1 < sw ) {
+                    float c = dist[u + 1] + ortho_step;
+                    if( c < d ) d = c;
+                }
+                if( sy + 1 < sh ) {
+                    float c = dist[u + sw] + ortho_step;
+                    if( c < d ) d = c;
+                    if( sx + 1 < sw ) {
+                        float cd = dist[u + sw + 1] + diag_step;
+                        if( cd < d ) d = cd;
+                    }
+                    if( sx > 0 ) {
+                        float cd = dist[u + sw - 1] + diag_step;
+                        if( cd < d ) d = cd;
+                    }
+                }
+                dist[u] = d;
+            }
+        }
+
+        // Apply sign (+ tile wins, - canvas wins) and run 1-pass [1,2,1]/4 separable anti-staircase smooth
+        final float [] tmp = new float[n_cells];
+        for(int u = 0; u < n_cells; u++) {
+            out_sdf[u] = (owner[u] == 1) ? dist[u] : -dist[u];
+        }
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                if( owner[u] < 0 ) {
+                    tmp[u] = out_sdf[u];
+                    continue;
+                }
+                float c = out_sdf[u];
+                float l = (sx > 0 && owner[u - 1] >= 0) ? out_sdf[u - 1] : c;
+                float r = (sx + 1 < sw && owner[u + 1] >= 0) ? out_sdf[u + 1] : c;
+                tmp[u] = 0.25f * l + 0.50f * c + 0.25f * r;
+            }
+        }
+        for(int sy = 0; sy < sh; sy++) {
+            int ro = sy * sw;
+            for(int sx = 0; sx < sw; sx++) {
+                int u = ro + sx;
+                if( owner[u] < 0 ) continue;
+                float c = tmp[u];
+                float up = (sy > 0 && owner[u - sw] >= 0) ? tmp[u - sw] : c;
+                float dn = (sy + 1 < sh && owner[u + sw] >= 0) ? tmp[u + sw] : c;
+                out_sdf[u] = 0.25f * up + 0.50f * c + 0.25f * dn;
+            }
+        }
+        return true;
+    }
+
+    /** Repairs isolated 1-2 px dead-black pinhole artifacts (e.g. from extreme spherical warp corners)
+     *  inside an ARGB_8888 strip while leaving real contiguous dark shadows 100% untouched.
+     */
+    public static void repairPinholeArtifactsStrip(int [] pixels, int width, int total_rows, int y_start, int y_end) {
+        final int r0 = Math.max(1, y_start);
+        final int r1 = Math.min(total_rows - 1, y_end);
+        for(int y = r0; y < r1; y++) {
+            final int row_off = y * width;
+            for(int x = 1; x < width - 1; x++) {
+                final int idx = row_off + x;
+                final int p = pixels[idx];
+                if( ((p >>> 16) & 0xFF) > 2 || ((p >>> 8) & 0xFF) > 2 || (p & 0xFF) > 2 ) {
+                    continue;
+                }
+                final int pL = pixels[idx - 1];
+                final int pR = pixels[idx + 1];
+                final int pU = pixels[idx - width];
+                final int pD = pixels[idx + width];
+                int sum_r = 0, sum_g = 0, sum_b = 0, bright_cnt = 0;
+                for(int k = 0; k < 4; k++) {
+                    int pn = (k == 0) ? pL : (k == 1) ? pR : (k == 2) ? pU : pD;
+                    int nr = (pn >>> 16) & 0xFF;
+                    int ng = (pn >>> 8) & 0xFF;
+                    int nb = pn & 0xFF;
+                    int ny = (77 * nr + 150 * ng + 29 * nb) >> 8;
+                    if( ny >= 24 ) {
+                        sum_r += nr;
+                        sum_g += ng;
+                        sum_b += nb;
+                        bright_cnt++;
+                    }
+                }
+                if( bright_cnt >= 3 ) {
+                    int out_r = (sum_r + (bright_cnt >> 1)) / bright_cnt;
+                    int out_g = (sum_g + (bright_cnt >> 1)) / bright_cnt;
+                    int out_b = (sum_b + (bright_cnt >> 1)) / bright_cnt;
+                    pixels[idx] = 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b;
+                }
+            }
+        }
+    }
+
+    // Precomputed Gaussian range LUTs (0..256 scale) for strong yet detail-preserving YCbCr denoising
+    private static final int [] DENOISE_LUT_LUMA_MID = buildGaussianLut(14.5);
+    private static final int [] DENOISE_LUT_LUMA_SHAD = buildGaussianLut(21.0);
+    private static final int [] DENOISE_LUT_CHROMA_Y = buildGaussianLut(28.0);
+    private static final int [] DENOISE_LUT_CHROMA_C = buildGaussianLut(68.0);
 
     private static int [] buildGaussianLut(double sigma) {
         int [] lut = new int[512];
@@ -5934,107 +7747,145 @@ public class PanoramaProcessor {
         }
     }
 
-    /** Gentle, high-quality edge-preserving YCbCr denoiser on an ARGB_8888 pixel strip:
-     *  - Chroma (Cb/Cr): 13-tap 5x5 isotropic joint bilateral filter guided by luminance edges,
-     *    eliminating shadow/sky color blotches with zero color bleeding across edges.
-     *  - Luminance (Y): conservative 3x3 bilateral filter (tight sigma=9, shadow-adaptive 35..55% blend,
-     *    hard delta cap <= 7..10) so fine textures, foliage, and sharp edges stay crisp and natural.
+    /** High-quality edge-preserving YCbCr denoiser on an ARGB_8888 pixel strip:
+     *  - Chroma (Cb/Cr): 21-tap radius-3 isotropic joint bilateral filter guided by luminance edges
+     *    (sigma_y=28, sigma_c=68, 92% midtones / 98% shadows), wiping out wide shadow & sky color blotches
+     *    with zero color bleeding across edges.
+     *  - Luminance (Y): 13-tap 5x5 diamond shadow-adaptive bilateral filter (sigma=14.5 midtones / 21 shadows,
+     *    67..88% blend, delta cap <= 15..22), cleanly smoothing ISO grain while keeping sharp edges razor crisp.
      */
     public static void denoiseStripGentle(int [] src, int [] dst, byte [] y_buf, byte [] cb_buf, byte [] cr_buf,
                                           int width, int total_rows, int y_start, int y_end, int dst_row_offset) {
-        final int [] lut_ly = DENOISE_LUT_LUMA_Y;
+        final int [] lut_ly_mid = DENOISE_LUT_LUMA_MID;
+        final int [] lut_ly_shad = DENOISE_LUT_LUMA_SHAD;
         final int [] lut_cy = DENOISE_LUT_CHROMA_Y;
         final int [] lut_cc = DENOISE_LUT_CHROMA_C;
         final int w2 = width << 1;
+        final int w3 = width * 3;
 
         for(int y = y_start; y < y_end; y++) {
             final int src_row = y * width;
             final int dst_row = (y - dst_row_offset) * width;
-            if( y < 2 || y >= total_rows - 2 ) {
+            if( y < 3 || y >= total_rows - 3 ) {
                 System.arraycopy(src, src_row, dst, dst_row, width);
                 continue;
             }
             dst[dst_row] = src[src_row];
             dst[dst_row + 1] = src[src_row + 1];
+            dst[dst_row + 2] = src[src_row + 2];
+            dst[dst_row + width - 3] = src[src_row + width - 3];
             dst[dst_row + width - 2] = src[src_row + width - 2];
             dst[dst_row + width - 1] = src[src_row + width - 1];
 
-            for(int x = 2; x < width - 2; x++) {
+            for(int x = 3; x < width - 3; x++) {
                 final int idx = src_row + x;
                 final int y0 = y_buf[idx] & 0xFF;
                 final int cb0 = cb_buf[idx];
                 final int cr0 = cr_buf[idx];
+                final int [] lut_ly = (y0 < 96) ? lut_ly_shad : lut_ly_mid;
 
-                // Center pixel weight (256)
+                // Center pixel weights (luma 256, chroma 220 so noisy center doesn't dominate chroma average)
                 int yw_sum = 256;
                 int y_sum = y0 << 8;
-                int cw_sum = 256;
-                int cb_sum = cb0 << 8;
-                int cr_sum = cr0 << 8;
+                int cw_sum = 220;
+                int cb_sum = cb0 * 220;
+                int cr_sum = cr0 * 220;
 
-                // 4 cardinal r=1 neighbors (spatial weight ~0.80 -> 204): luma + chroma
+                // 4 cardinal r=1 neighbors (weight 220): luma + chroma
                 for(int k = 0; k < 4; k++) {
                     final int n = (k == 0) ? (idx - 1) : (k == 1) ? (idx + 1) : (k == 2) ? (idx - width) : (idx + width);
                     final int yn = y_buf[n] & 0xFF;
                     final int cbn = cb_buf[n];
                     final int crn = cr_buf[n];
                     final int ady = Math.abs(yn - y0);
-                    final int wl = (204 * lut_ly[ady]) >> 8;
+                    final int wl = (220 * lut_ly[ady]) >> 8;
                     yw_sum += wl;
                     y_sum += wl * yn;
 
                     final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
-                    final int wc = (204 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    final int wc = (220 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
                     cw_sum += wc;
                     cb_sum += wc * cbn;
                     cr_sum += wc * crn;
                 }
 
-                // 4 diagonal r=1 neighbors (spatial weight ~0.60 -> 154): luma + chroma
+                // 4 diagonal r=1 neighbors (luma 176, chroma 192): luma + chroma
                 for(int k = 0; k < 4; k++) {
                     final int n = (k == 0) ? (idx - width - 1) : (k == 1) ? (idx - width + 1) : (k == 2) ? (idx + width - 1) : (idx + width + 1);
                     final int yn = y_buf[n] & 0xFF;
                     final int cbn = cb_buf[n];
                     final int crn = cr_buf[n];
                     final int ady = Math.abs(yn - y0);
-                    final int wl = (154 * lut_ly[ady]) >> 8;
+                    final int wl = (176 * lut_ly[ady]) >> 8;
                     yw_sum += wl;
                     y_sum += wl * yn;
 
                     final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
-                    final int wc = (154 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    final int wc = (192 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
                     cw_sum += wc;
                     cb_sum += wc * cbn;
                     cr_sum += wc * crn;
                 }
 
-                // 4 outer r=2 cardinal neighbors (spatial weight ~0.45 -> 115): chroma ONLY (preserves luma micro-detail)
+                // 4 cardinal r=2 neighbors (luma 120, chroma 168): smooths 2px demosaiced grain
                 for(int k = 0; k < 4; k++) {
                     final int n = (k == 0) ? (idx - 2) : (k == 1) ? (idx + 2) : (k == 2) ? (idx - w2) : (idx + w2);
                     final int yn = y_buf[n] & 0xFF;
                     final int cbn = cb_buf[n];
                     final int crn = cr_buf[n];
                     final int ady = Math.abs(yn - y0);
+                    final int wl = (120 * lut_ly[ady]) >> 8;
+                    yw_sum += wl;
+                    y_sum += wl * yn;
+
                     final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
-                    final int wc = (115 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    final int wc = (168 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
                     cw_sum += wc;
                     cb_sum += wc * cbn;
                     cr_sum += wc * crn;
                 }
 
-                // Gentle, shadow-adaptive luminance delta (35% midtones/highlights, up to 55% deep shadows)
+                // 4 diagonal r=2 neighbors (weight 144): chroma only (isotropic 5x5 footprint)
+                for(int k = 0; k < 4; k++) {
+                    final int n = (k == 0) ? (idx - w2 - 2) : (k == 1) ? (idx - w2 + 2) : (k == 2) ? (idx + w2 - 2) : (idx + w2 + 2);
+                    final int yn = y_buf[n] & 0xFF;
+                    final int cbn = cb_buf[n];
+                    final int crn = cr_buf[n];
+                    final int ady = Math.abs(yn - y0);
+                    final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
+                    final int wc = (144 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    cw_sum += wc;
+                    cb_sum += wc * cbn;
+                    cr_sum += wc * crn;
+                }
+
+                // 4 outer cardinal r=3 neighbors (weight 120): chroma only (wipes out wide shadow/sky color blotches)
+                for(int k = 0; k < 4; k++) {
+                    final int n = (k == 0) ? (idx - 3) : (k == 1) ? (idx + 3) : (k == 2) ? (idx - w3) : (idx + w3);
+                    final int yn = y_buf[n] & 0xFF;
+                    final int cbn = cb_buf[n];
+                    final int crn = cr_buf[n];
+                    final int ady = Math.abs(yn - y0);
+                    final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
+                    final int wc = (120 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    cw_sum += wc;
+                    cb_sum += wc * cbn;
+                    cr_sum += wc * crn;
+                }
+
+                // Stronger, shadow-adaptive luminance delta (67% midtones/highlights, up to 88% deep shadows)
                 final int y_filt = (y_sum + (yw_sum >> 1)) / yw_sum;
                 final int dy_raw = y_filt - y0;
-                final int luma_str = (y0 >= 96) ? 90 : (140 - ((y0 * 50) / 96));
+                final int luma_str = (y0 >= 112) ? 172 : (224 - ((y0 * 52) / 112));
                 int dy = (dy_raw * luma_str + (dy_raw >= 0 ? 128 : -128)) / 256;
-                final int dy_cap = (y0 < 80) ? 10 : 7;
+                final int dy_cap = (y0 < 96) ? 22 : 15;
                 if( dy > dy_cap ) dy = dy_cap;
                 else if( dy < -dy_cap ) dy = -dy_cap;
 
-                // Clean edge-preserving chroma delta (76% midtones, 90% shadows)
+                // Strong edge-preserving chroma delta (92% midtones, 98% shadows)
                 final int cb_filt = (cb_sum >= 0) ? ((cb_sum + (cw_sum >> 1)) / cw_sum) : ((cb_sum - (cw_sum >> 1)) / cw_sum);
                 final int cr_filt = (cr_sum >= 0) ? ((cr_sum + (cw_sum >> 1)) / cw_sum) : ((cr_sum - (cw_sum >> 1)) / cw_sum);
-                final int chroma_str = (y0 < 96) ? 230 : 195;
+                final int chroma_str = (y0 < 112) ? 250 : 236;
                 final int dcb = ((cb_filt - cb0) * chroma_str) / 256;
                 final int dcr = ((cr_filt - cr0) * chroma_str) / 256;
 
@@ -6055,8 +7906,8 @@ public class PanoramaProcessor {
         }
     }
 
-    /** Applies multi-core edge-guided Chromatic Aberration removal + gentle YCbCr denoising in-place
-     *  on a panorama Bitmap using compact row-striped scratch buffers (zero extra full-image Bitmap).
+    /** Applies multi-core pinhole cleanup + edge-guided Chromatic Aberration removal + strong
+     *  edge-preserving YCbCr denoising in-place on a panorama Bitmap using compact row-striped scratch buffers.
      */
     public static void enhancePanoramaBitmap(final Bitmap bitmap, final int num_threads) {
         if( bitmap == null || !bitmap.isMutable() ) {
@@ -6064,12 +7915,12 @@ public class PanoramaProcessor {
         }
         final int width = bitmap.getWidth();
         final int height = bitmap.getHeight();
-        if( width < 10 || height < 10 ) {
+        if( width < 12 || height < 12 ) {
             return;
         }
 
-        // Halo of 5 rows above & below each strip covers 3-px CA removal + 2-px chroma denoise with zero strip seams
-        final int HALO = 5;
+        // Halo of 6 rows above & below each strip covers 3-px CA removal + 3-px chroma denoise with zero strip seams
+        final int HALO = 6;
         final int STRIP_H = Math.max(32, Math.min(128, (2 * 1024 * 1024) / Math.max(1, width)));
         final int max_buf_rows = STRIP_H + 2 * HALO;
 
@@ -6121,6 +7972,17 @@ public class PanoramaProcessor {
                     prev_tail_count = tail_rows;
                 }
 
+                // Step 0: Repair any stray isolated dead-black pinhole specks before CA/denoising (parallel)
+                final AtomicInteger next_pin = new AtomicInteger(0);
+                runParallel(pool, Math.min(threads, buf_rows), () -> {
+                    for(;;) {
+                        int r0 = next_pin.getAndAdd(8);
+                        if( r0 >= buf_rows ) break;
+                        int r1 = Math.min(buf_rows, r0 + 8);
+                        repairPinholeArtifactsStrip(strip_in, width, buf_rows, r0, r1);
+                    }
+                });
+
                 // Step 1: Extract luminance Y for CA edge detection across all loaded rows (parallel)
                 final AtomicInteger next_y1 = new AtomicInteger(0);
                 runParallel(pool, Math.min(threads, buf_rows), () -> {
@@ -6138,9 +8000,9 @@ public class PanoramaProcessor {
                     }
                 });
 
-                // Step 2: Edge-guided Chromatic Aberration removal across [out_offset - 2 .. out_offset + batch_h + 2]
-                final int ca_y0 = Math.max(0, out_offset - 2);
-                final int ca_y1 = Math.min(buf_rows, out_offset + batch_h + 2);
+                // Step 2: Edge-guided Chromatic Aberration removal across [out_offset - 3 .. out_offset + batch_h + 3]
+                final int ca_y0 = Math.max(0, out_offset - 3);
+                final int ca_y1 = Math.min(buf_rows, out_offset + batch_h + 3);
                 final int ca_rows = ca_y1 - ca_y0;
                 final AtomicInteger next_ca = new AtomicInteger(ca_y0);
                 runParallel(pool, Math.min(threads, ca_rows), () -> {
@@ -6174,7 +8036,7 @@ public class PanoramaProcessor {
                     }
                 });
 
-                // Step 4: Gentle edge-preserving YCbCr denoising across output batch [out_offset .. out_offset + batch_h]
+                // Step 4: Stronger edge-preserving YCbCr denoising across output batch [out_offset .. out_offset + batch_h]
                 final int den_y1 = out_offset + batch_h;
                 final AtomicInteger next_den = new AtomicInteger(out_offset);
                 runParallel(pool, Math.min(threads, batch_h), () -> {

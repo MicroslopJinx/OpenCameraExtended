@@ -1825,12 +1825,13 @@ public class ImageSaver extends Thread {
                         grid_rows = 1;
                         float cam_y = request.camera_view_angle_y;
                         float target_angle_deg = main_activity.getApplicationInterface().getPanoramaMaxAnglePref();
-                        float nom_step = cam_y / MyApplicationInterface.getPanoramaPicsPerScreen();
+                        float base_pps = MyApplicationInterface.computePanoramaPicsPerScreen(cam_y);
+                        float nom_step = cam_y / base_pps;
                         int total_steps = Math.max(1, Math.round(target_angle_deg / Math.max(1.0f, nom_step)));
                         float step_deg = target_angle_deg / total_steps;
                         effective_pics_per_screen = (step_deg > 1.0e-3f && cam_y > 1.0e-3f)
                                 ? (cam_y / step_deg)
-                                : MyApplicationInterface.getPanoramaPicsPerScreen();
+                                : base_pps;
                         dir_left_to_right = request.panorama_dir_left_to_right;
                     }
 
@@ -2500,13 +2501,14 @@ public class ImageSaver extends Thread {
                 float ax = request.camera_view_angle_x;
                 float ay = request.camera_view_angle_y;
                 float horiz_fov = (ax > 0.0f && ay > 0.0f) ? Math.min(ax, ay) : main_activity.getPreview().getEffectiveViewAngleY(false);
-                float super_pics_per_screen = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(ax, ay);
-                float angle_per_col = horiz_fov / super_pics_per_screen;
-                total_angle = Math.min(360.0f, horiz_fov + angle_per_col * (request.super_panorama_cols - 1));
+                float span_x = (ax > 0.0f && ay > 0.0f)
+                        ? MyApplicationInterface.computeSuperPanoramaAxisSpanDeg(request.super_panorama_cols, horiz_fov, ax, ay)
+                        : (horiz_fov / MyApplicationInterface.computeSuperPanoramaPicsPerScreen(ax, ay)) * (request.super_panorama_cols - 1);
+                total_angle = Math.min(360.0f, horiz_fov + span_x);
             }
             else {
                 float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
-                float angle_per_pic = camera_angle_y / MyApplicationInterface.getPanoramaPicsPerScreen();
+                float angle_per_pic = camera_angle_y / MyApplicationInterface.computePanoramaPicsPerScreen(camera_angle_y);
                 total_angle = Math.min(360.0f, camera_angle_y + angle_per_pic * Math.max(0, n_pics - 1));
             }
             float n_pics_for_360 = 360.0f / Math.max(1.0f, total_angle);
