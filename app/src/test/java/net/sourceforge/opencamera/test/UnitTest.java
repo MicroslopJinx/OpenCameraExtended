@@ -1497,19 +1497,416 @@ public class UnitTest {
         final long GB = 1024L * 1024L * 1024L;
         final long MB = 1024L * 1024L;
 
-        // Galaxy S24+ (12 GB total, 5.5 GB avail) with 12MP tile reserve (72 MB) -> unlocks up to 400 MP safely
+        // 8GB+ devices allow up to ~24MP (5800px) fast/burst streams (still blocking 50MP remosaic); lower RAM caps at 12MP (4160px)
+        assertEquals(5800, MyApplicationInterface.computePanoramaMaxCaptureWidth(true, 12L * GB));
+        assertEquals(4160, MyApplicationInterface.computePanoramaMaxCaptureWidth(true, 6L * GB));
+
+        // Galaxy S24+ (12 GB total, 5.5 GB avail) with 12MP tile reserve (72 MB) -> 150 MP cap (~600 MB ARGB)
         long s24_high = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 5500L * MB, false, 72L * MB);
-        assertTrue(s24_high >= 350_000_000L);
-        assertTrue(s24_high <= 400_000_000L);
+        assertEquals(150_000_000L, s24_high);
         // Must remain strictly below Integer.MAX_VALUE / 4 (~536 MP) so ARGB_8888 Bitmap.getByteCount() never overflows int32
         assertTrue(s24_high <= (Integer.MAX_VALUE / 4L));
 
-        // Galaxy S24+ under moderate background load (4.0 GB avail) with 50MP tile reserve (300 MB) -> still >= 220 MP
-        long s24_50mp = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 4000L * MB, false, 300L * MB);
-        assertTrue(s24_50mp >= 220_000_000L);
-        assertTrue(s24_50mp <= 400_000_000L);
+        // 8 GB device under moderate load (3.0 GB avail) with 12MP tile reserve (72 MB) -> stays well within zRAM-safe range
+        long mid_device = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(8L * GB, 3000L * MB, false, 72L * MB);
+        assertTrue(mid_device >= 65_000_000L);
+        assertTrue(mid_device <= 150_000_000L);
 
         // Low memory flag enforces safe 36 MP floor (144 MB native)
         assertEquals(36_000_000L, net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaMaxCanvasPixels(12L * GB, 500L * MB, true, 72L * MB));
+
+        // Proportional angular padding: 3.5 deg at 3x tele, 5.0 deg at 1x wide & 0.6x ultrawide
+        double pad_3x = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaAngularPaddingRad(Math.toRadians(18.0), Math.toRadians(24.0));
+        assertEquals(Math.toRadians(3.5), pad_3x, 1.0e-6);
+        double pad_1x = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaAngularPaddingRad(Math.toRadians(54.0), Math.toRadians(68.0));
+        assertEquals(Math.toRadians(5.0), pad_1x, 1.0e-6);
+
+        // Sensor angular density preserves full rectilinear detail on wide/ultrawide instead of center-only f_cam
+        double f_cam_1x = 3000.0 / (2.0 * Math.tan(Math.toRadians(54.0) / 2.0));
+        double fov_x_1x = 2.0 * Math.atan(3000.0 / (2.0 * f_cam_1x));
+        double fov_y_1x = 2.0 * Math.atan(4000.0 / (2.0 * f_cam_1x));
+        double f_sensor_1x = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaSensorDensity(3000, 4000, f_cam_1x, fov_x_1x, fov_y_1x);
+        assertTrue("1x sensor density should recover ~14% linear resolution over center-only f_cam", f_sensor_1x > f_cam_1x * 1.12);
+
+        double f_cam_uw = 3000.0 / (2.0 * Math.tan(Math.toRadians(84.0) / 2.0));
+        double fov_x_uw = 2.0 * Math.atan(3000.0 / (2.0 * f_cam_uw));
+        double fov_y_uw = 2.0 * Math.atan(4000.0 / (2.0 * f_cam_uw));
+        double f_sensor_uw = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaSensorDensity(3000, 4000, f_cam_uw, fov_x_uw, fov_y_uw);
+        assertTrue("0.6x sensor density should recover >30% linear resolution over center-only f_cam", f_sensor_uw > f_cam_uw * 1.30);
+    }
+
+    @Test
+    public void testSuperPanoramaBilinearPackedRgb() {
+        // Exact corners: fx/fy in {0, 256} must return exact corner RGB without overflow
+        int c00 = 0xFF102030;
+        int c10 = 0xFFFF00FF;
+        int c01 = 0xFF00FF00;
+        int c11 = 0xFFFFFFFF;
+        assertEquals(0x00102030, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(c00, c10, c01, c11, 0, 0));
+        assertEquals(0x00FF00FF, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(c00, c10, c01, c11, 256, 0));
+        assertEquals(0x0000FF00, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(c00, c10, c01, c11, 0, 256));
+        assertEquals(0x00FFFFFF, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(c00, c10, c01, c11, 256, 256));
+
+        // All-white & all-black midpoint stability (verifies zero overflow at 255*256 + rounding)
+        assertEquals(0x00FFFFFF, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 128, 128));
+        assertEquals(0x00000000, net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000, 128, 128));
+
+        // Midpoint between (0, 100, 200) and (200, 100, 0) -> (100, 100, 100)
+        int left = 0xFF0064C8;
+        int right = 0xFFC86400;
+        int mid = net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(left, right, left, right, 128, 128);
+        assertEquals(100, (mid >>> 16) & 0xFF);
+        assertEquals(100, (mid >>> 8) & 0xFF);
+        assertEquals(100, mid & 0xFF);
+
+        // Zero channel cross-talk: pure blue max (0,0,255) must never bleed into R or G
+        int blue = 0xFF0000FF;
+        int b_mid = net.sourceforge.opencamera.PanoramaProcessor.bilinearSamplePackedRgb(blue, blue, blue, blue, 128, 128);
+        assertEquals(0x000000FF, b_mid);
+    }
+
+    @Test
+    public void testSuperPanoramaCenterOutwardTileOrder() {
+        // 5x5 full grid: center (2,2) is serpentine index 12 and must come first
+        int [] order5 = net.sourceforge.opencamera.PanoramaProcessor.buildCenterOutwardTileOrder(5, 5, 25);
+        assertEquals(25, order5.length);
+        assertEquals(12, order5[0]);
+
+        boolean [] seen = new boolean[25];
+        boolean [][] placed = new boolean[5][5];
+        int two_neighbor_count = 0;
+        for(int step = 0; step < order5.length; step++) {
+            int idx = order5[step];
+            assertTrue(idx >= 0 && idx < 25);
+            assertFalse(seen[idx]);
+            seen[idx] = true;
+            int r = idx / 5;
+            int c = (r % 2 == 0) ? (idx % 5) : (4 - (idx % 5));
+            if( step > 0 ) {
+                int adj = 0;
+                if( r > 0 && placed[r - 1][c] ) adj++;
+                if( r < 4 && placed[r + 1][c] ) adj++;
+                if( c > 0 && placed[r][c - 1] ) adj++;
+                if( c < 4 && placed[r][c + 1] ) adj++;
+                assertTrue("Every tile after center must overlap at least 1 placed neighbor", adj >= 1);
+                if( adj >= 2 ) two_neighbor_count++;
+            }
+            placed[r][c] = true;
+        }
+        // In a 5x5 grid, all 16 non-axis tiles must lock onto 2 orthogonal neighbors simultaneously
+        assertEquals(16, two_neighbor_count);
+
+        // Partial 5x5 capture (19 tiles) must visit all 19 tiles once without gaps
+        int [] partial = net.sourceforge.opencamera.PanoramaProcessor.buildCenterOutwardTileOrder(5, 5, 19);
+        assertEquals(19, partial.length);
+        boolean [] seen_p = new boolean[19];
+        for(int idx : partial) {
+            assertTrue(idx >= 0 && idx < 19);
+            assertFalse(seen_p[idx]);
+            seen_p[idx] = true;
+        }
+    }
+
+    @Test
+    public void testSuperPanoramaMultiCoreCropRect() {
+        final int w = 1200;
+        final int h = 1100; // >= 1024 so coarse S=8 + 1px exact edge expansion path executes
+        final int rows_per_slab = 400;
+        final int num_slabs = (h + rows_per_slab - 1) / rows_per_slab;
+        java.nio.IntBuffer [] slabs = new java.nio.IntBuffer[num_slabs];
+        for(int s = 0; s < num_slabs; s++) {
+            int s_rows = Math.min(rows_per_slab, h - s * rows_per_slab);
+            slabs[s] = java.nio.IntBuffer.allocate(s_rows * w);
+        }
+
+        // Fill an irregular valid rectangle with non-multiple-of-8 boundaries: x in [73..1117], y in [51..1043]
+        final int rx0 = 73, ry0 = 51, rx1 = 1117, ry1 = 1043;
+        for(int y = ry0; y <= ry1; y++) {
+            java.nio.IntBuffer sb = slabs[y / rows_per_slab];
+            int ro = (y % rows_per_slab) * w;
+            for(int x = rx0; x <= rx1; x++) {
+                sb.put(ro + x, 0xFF808080);
+            }
+        }
+        // Also add a single invalid notch at (rx0, ry0) -> top-left corner missing 10x10
+        for(int y = ry0; y < ry0 + 10; y++) {
+            java.nio.IntBuffer sb = slabs[y / rows_per_slab];
+            int ro = (y % rows_per_slab) * w;
+            for(int x = rx0; x < rx0 + 10; x++) {
+                sb.put(ro + x, 0);
+            }
+        }
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            // 1. Cropped mode: must contain ZERO invalid pixels and closely match maximal inscribed rect
+            int [] cropped = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaCropRect(
+                    slabs, w, h, rows_per_slab, true, pool, 4);
+            assertNotNull(cropped);
+            assertEquals(rx0 + 10, cropped[0]); // notch pushes left edge right by 10 (larger area than pushing top down)
+            assertEquals(ry0, cropped[1]);
+            assertEquals(rx1, cropped[2]);
+            assertEquals(ry1, cropped[3]);
+            for(int y = cropped[1]; y <= cropped[3]; y++) {
+                java.nio.IntBuffer sb = slabs[y / rows_per_slab];
+                int ro = (y % rows_per_slab) * w;
+                for(int x = cropped[0]; x <= cropped[2]; x++) {
+                    assertTrue("Cropped pixel must be valid", (sb.get(ro + x) & 0xFF000000) != 0);
+                }
+            }
+
+            // 2. Uncropped mode: must tightly bound all non-empty pixels
+            int [] uncropped = net.sourceforge.opencamera.PanoramaProcessor.computeSuperPanoramaCropRect(
+                    slabs, w, h, rows_per_slab, false, pool, 4);
+            assertNotNull(uncropped);
+            assertEquals(rx0, uncropped[0]);
+            assertEquals(ry0, uncropped[1]);
+            assertEquals(rx1, uncropped[2]);
+            assertEquals(ry1, uncropped[3]);
+        }
+        finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSuperPanoramaPhotometricLut() {
+        int [] lut = new int[256];
+
+        // Identity must map every byte 0..255 exactly
+        net.sourceforge.opencamera.PanoramaProcessor.buildPhotometricChannelLut(lut, 1.0f, 1.0f);
+        for(int v = 0; v < 256; v++) {
+            assertEquals(v, lut[v]);
+        }
+
+        // +1 EV linear brightening (2.0x): strictly monotonic, exact endpoints 0->0 and 255->255, smooth highlight shoulder
+        net.sourceforge.opencamera.PanoramaProcessor.buildPhotometricChannelLut(lut, 2.0f, 1.0f);
+        assertEquals(0, lut[0]);
+        assertEquals(255, lut[255]);
+        assertTrue("Midtone 128 +1 EV linear should land near sRGB 174", lut[128] >= 168 && lut[128] <= 180);
+        // Smooth highlight shoulder must prevent hard-clipping 220..240 all to flat 255
+        assertTrue("Highlight 225 should roll off smoothly below 255", lut[225] > 225 && lut[225] < 255);
+        for(int v = 1; v < 256; v++) {
+            assertTrue("Brightening LUT must be non-decreasing", lut[v] >= lut[v - 1]);
+            assertTrue("Brightening LUT must never darken input", lut[v] >= v);
+        }
+
+        // -1 EV linear darkening (0.5x): strictly monotonic, reduces midtones accurately in linear light
+        net.sourceforge.opencamera.PanoramaProcessor.buildPhotometricChannelLut(lut, 0.5f, 1.0f);
+        assertEquals(0, lut[0]);
+        assertTrue("Midtone 180 -1 EV linear should land near sRGB 132", lut[180] >= 126 && lut[180] <= 138);
+        for(int v = 1; v < 256; v++) {
+            assertTrue("Darkening LUT must be non-decreasing", lut[v] >= lut[v - 1]);
+            assertTrue("Darkening LUT must never brighten input", lut[v] <= v);
+        }
+    }
+
+    @Test
+    public void testSuperPanoramaFovAdaptiveSpacing() {
+        // 3x telephoto (~27x20 deg) stays at the baseline 2.2 pics/screen
+        float pps_3x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(27.0f, 20.0f);
+        assertEquals(2.2f, pps_3x, 1.0e-4f);
+
+        // 1x wide (~70x54 deg) increases pics/screen so vertical step stays <= 18.5 deg
+        float pps_1x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(70.0f, 54.0f);
+        assertTrue("1x should be spaced closer than 3x", pps_1x > 3.5f);
+        assertTrue("1x vertical step should be <= 18.5 deg", 70.0f / pps_1x <= 18.5f);
+
+        // 0.6x ultrawide (~102x82 deg) spaces dots even closer so vertical step stays <= 18.5 deg
+        float pps_06x = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(102.0f, 82.0f);
+        assertTrue("0.6x should be spaced closer than 1x", pps_06x > pps_1x + 1.0f);
+        assertTrue("0.6x vertical step should be <= 18.5 deg", 102.0f / pps_06x <= 18.5f);
+    }
+
+    @Test
+    public void testSuperPanoramaFrontCameraGeometry() {
+        // Front camera aims +Z at target (sin(ax)*cos(ay), sin(ay), +cos(ax)*cos(ay)) via R_gyro = R_y(+ax) * R_x(-ay).
+        // Conjugating by F = diag(-1, +1, -1) must equal buildIdealSuperPanoramaMatrix(-ax, +ay) identically.
+        double ax = Math.toRadians(22.0);
+        double ay = Math.toRadians(14.0);
+        double cx = Math.cos(ax), sx = Math.sin(ax);
+        double cy = Math.cos(ay), sy = Math.sin(ay);
+        float [] r_gyro = new float[]{
+                (float) cx,        (float) (-sx * sy), (float) (sx * cy),
+                0.0f,              (float) cy,         (float) sy,
+                (float) (-sx),     (float) (-cx * sy), (float) (cx * cy)
+        };
+        // Verify R_gyro * (0, 0, +1) equals the front-camera target vector
+        assertEquals((float) (sx * cy), r_gyro[2], 1.0e-5f);
+        assertEquals((float) sy, r_gyro[5], 1.0e-5f);
+        assertEquals((float) (cx * cy), r_gyro[8], 1.0e-5f);
+
+        float [] r_eff = net.sourceforge.opencamera.PanoramaProcessor.convertFrontFacingGyroMatrix(r_gyro);
+        float [] ideal = net.sourceforge.opencamera.PanoramaProcessor.buildIdealSuperPanoramaMatrix(-ax, ay);
+        for(int i = 0; i < 9; i++) {
+            assertEquals("Entry " + i + " must match ideal back-frame pose", ideal[i], r_eff[i], 1.0e-5f);
+        }
+
+        // Pure CW screen roll (top of phone tilted right toward +X): R_gyro = R_z(-roll)
+        // In the un-mirrored front photo (+X_dev is on the left), the top of the phone tilts left (-X_cam).
+        double roll = Math.toRadians(15.0);
+        float cr = (float) Math.cos(roll), sr = (float) Math.sin(roll);
+        float [] r_roll = new float[]{
+                 cr, sr, 0.0f,
+                -sr, cr, 0.0f,
+                0.0f, 0.0f, 1.0f
+        };
+        float [] r_roll_eff = net.sourceforge.opencamera.PanoramaProcessor.convertFrontFacingGyroMatrix(r_roll);
+        // R_eff * (0, 1, 0) = (r_roll_eff[1], r_roll_eff[4], r_roll_eff[7]) = (-sin(roll), +cos(roll), 0)
+        assertEquals(-sr, r_roll_eff[1], 1.0e-5f);
+        assertEquals(cr, r_roll_eff[4], 1.0e-5f);
+        assertEquals(0.0f, r_roll_eff[7], 1.0e-5f);
+    }
+
+    @Test
+    public void testPanoramaChromaticAberrationRemoval() {
+        final int w = 32;
+        final int h = 24;
+        final int [] src = new int[w * h];
+        final int [] dst = new int[w * h];
+        final byte [] y_buf = new byte[w * h];
+
+        // Case 1: High-contrast dark-to-bright vertical edge with purple/magenta CA fringe at x=15..16
+        for(int y = 0; y < h; y++) {
+            for(int x = 0; x < w; x++) {
+                int r, g, b;
+                if( x < 15 ) {
+                    r = 25; g = 25; b = 25; // dark foreground
+                }
+                else if( x == 15 ) {
+                    r = 185; g = 105; b = 205; // strong purple CA fringe on edge
+                }
+                else {
+                    r = 235; g = 235; b = 235; // bright neutral sky
+                }
+                src[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+                y_buf[y * w + x] = (byte) ((77 * r + 150 * g + 29 * b + 128) >> 8);
+            }
+        }
+
+        net.sourceforge.opencamera.PanoramaProcessor.removeChromaticAberrationStrip(src, dst, y_buf, w, h, 0, h);
+
+        int p_fringe = dst[12 * w + 15];
+        int r_out = (p_fringe >>> 16) & 0xFF;
+        int g_out = (p_fringe >>> 8) & 0xFF;
+        int b_out = p_fringe & 0xFF;
+        int y_in = (77 * 185 + 150 * 105 + 29 * 205 + 128) >> 8;
+        int y_out = (77 * r_out + 150 * g_out + 29 * b_out + 128) >> 8;
+        assertTrue("Purple fringe R-G overshoot should drop sharply, got " + (r_out - g_out), Math.abs(r_out - g_out) < 16);
+        assertTrue("Purple fringe B-G overshoot should drop sharply, got " + (b_out - g_out), Math.abs(b_out - g_out) < 18);
+        assertTrue("Luminance must be preserved within +-2, in=" + y_in + " out=" + y_out, Math.abs(y_out - y_in) <= 2);
+
+        // Case 2: Real bright red sign next to bright gray wall must NOT be desaturated
+        for(int y = 0; y < h; y++) {
+            for(int x = 0; x < w; x++) {
+                int r, g, b;
+                if( x < 16 ) {
+                    r = 220; g = 30; b = 30; // real saturated red object
+                }
+                else {
+                    r = 210; g = 210; b = 210; // bright gray wall
+                }
+                src[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+                y_buf[y * w + x] = (byte) ((77 * r + 150 * g + 29 * b + 128) >> 8);
+            }
+        }
+        net.sourceforge.opencamera.PanoramaProcessor.removeChromaticAberrationStrip(src, dst, y_buf, w, h, 0, h);
+        int p_red = dst[12 * w + 15];
+        int red_rg = ((p_red >>> 16) & 0xFF) - ((p_red >>> 8) & 0xFF);
+        assertTrue("Real red object edge must stay saturated, got R-G=" + red_rg, red_rg >= 180);
+
+        // Case 3: Flat purple region must remain bit-for-bit identical
+        int flat_purple = (0xFF << 24) | (190 << 16) | (80 << 8) | 200;
+        byte flat_y = (byte) ((77 * 190 + 150 * 80 + 29 * 200 + 128) >> 8);
+        java.util.Arrays.fill(src, flat_purple);
+        java.util.Arrays.fill(y_buf, flat_y);
+        net.sourceforge.opencamera.PanoramaProcessor.removeChromaticAberrationStrip(src, dst, y_buf, w, h, 0, h);
+        assertEquals("Flat purple must be untouched", flat_purple, dst[12 * w + 15]);
+    }
+
+    @Test
+    public void testPanoramaGentleDenoising() {
+        final int w = 40;
+        final int h = 32;
+        final int [] src = new int[w * h];
+        final int [] dst = new int[w * h];
+        final byte [] y_buf = new byte[w * h];
+        final byte [] cb_buf = new byte[w * h];
+        final byte [] cr_buf = new byte[w * h];
+
+        // Case 1: Shadow region with realistic random chroma noise (+-18 in R/B) + mild luma grain (+-5)
+        java.util.Random rng = new java.util.Random(42L);
+        for(int y = 0; y < h; y++) {
+            for(int x = 0; x < w; x++) {
+                int ny = rng.nextInt(11) - 5;
+                int nc = rng.nextInt(33) - 16;
+                int r = Math.max(0, Math.min(255, 55 + ny + nc));
+                int g = Math.max(0, Math.min(255, 55 + ny));
+                int b = Math.max(0, Math.min(255, 55 + ny - nc));
+                src[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+                y_buf[y * w + x] = (byte) ((77 * r + 150 * g + 29 * b + 128) >> 8);
+                cb_buf[y * w + x] = (byte) ((-43 * r - 85 * g + 128 * b) >> 8);
+                cr_buf[y * w + x] = (byte) ((128 * r - 107 * g - 21 * b) >> 8);
+            }
+        }
+        net.sourceforge.opencamera.PanoramaProcessor.denoiseStripGentle(src, dst, y_buf, cb_buf, cr_buf, w, h, 0, h, 0);
+
+        double in_chroma_err = 0.0;
+        double out_chroma_err = 0.0;
+        int n_inner = 0;
+        for(int y = 4; y < h - 4; y++) {
+            for(int x = 4; x < w - 4; x++) {
+                int pin = src[y * w + x];
+                int pout = dst[y * w + x];
+                in_chroma_err += Math.abs(((pin >>> 16) & 0xFF) - (pin & 0xFF));
+                out_chroma_err += Math.abs(((pout >>> 16) & 0xFF) - (pout & 0xFF));
+                n_inner++;
+            }
+        }
+        in_chroma_err /= n_inner;
+        out_chroma_err /= n_inner;
+        assertTrue("Chroma noise should be strongly reduced (in=" + in_chroma_err + ", out=" + out_chroma_err + ")",
+                out_chroma_err < in_chroma_err * 0.45);
+
+        // Case 2: Sharp black-to-white step edge must NOT be blurred across the edge
+        for(int y = 0; y < h; y++) {
+            for(int x = 0; x < w; x++) {
+                int v = (x < 20) ? 20 : 230;
+                src[y * w + x] = (0xFF << 24) | (v << 16) | (v << 8) | v;
+                y_buf[y * w + x] = (byte) v;
+                cb_buf[y * w + x] = 0;
+                cr_buf[y * w + x] = 0;
+            }
+        }
+        net.sourceforge.opencamera.PanoramaProcessor.denoiseStripGentle(src, dst, y_buf, cb_buf, cr_buf, w, h, 0, h, 0);
+        int dark_edge = (dst[16 * w + 19] >>> 8) & 0xFF;
+        int bright_edge = (dst[16 * w + 20] >>> 8) & 0xFF;
+        assertEquals("Dark side of sharp edge must stay crisp", 20, dark_edge);
+        assertEquals("Bright side of sharp edge must stay crisp", 230, bright_edge);
+
+        // Case 3: Clean flat colored region must remain bit-for-bit identical
+        int clean_px = (0xFF << 24) | (140 << 16) | (165 << 8) | 120;
+        java.util.Arrays.fill(src, clean_px);
+        java.util.Arrays.fill(y_buf, (byte) ((77 * 140 + 150 * 165 + 29 * 120 + 128) >> 8));
+        java.util.Arrays.fill(cb_buf, (byte) ((-43 * 140 - 85 * 165 + 128 * 120) >> 8));
+        java.util.Arrays.fill(cr_buf, (byte) ((128 * 140 - 107 * 165 - 21 * 120) >> 8));
+        net.sourceforge.opencamera.PanoramaProcessor.denoiseStripGentle(src, dst, y_buf, cb_buf, cr_buf, w, h, 0, h, 0);
+        assertEquals("Clean flat pixel must be bit-for-bit identical", clean_px, dst[16 * w + 20]);
+    }
+
+    @Test
+    public void test1DPanoramaCenterOutwardOrder() {
+        int [] order = net.sourceforge.opencamera.PanoramaProcessor.buildCenterOutwardTileOrder(7, 1, 7);
+        assertEquals(7, order.length);
+        assertEquals("1D panorama BFS must start at center tile", 3, order[0]);
+        boolean [] placed = new boolean[7];
+        placed[order[0]] = true;
+        for(int k = 1; k < order.length; k++) {
+            int idx = order[k];
+            assertFalse("Duplicate tile in 1D order: " + idx, placed[idx]);
+            boolean has_adjacent = (idx > 0 && placed[idx - 1]) || (idx + 1 < 7 && placed[idx + 1]);
+            assertTrue("Tile " + idx + " must be adjacent to an already-placed tile", has_adjacent);
+            placed[idx] = true;
+        }
     }
 }

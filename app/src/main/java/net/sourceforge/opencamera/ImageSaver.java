@@ -18,7 +18,6 @@ import java.io.Writer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -90,6 +89,11 @@ public class ImageSaver extends Thread {
     public static volatile boolean test_small_queue_size; // needs to be static, as it needs to be set before activity is created to take effect
     public volatile boolean test_slow_saving;
     public volatile boolean test_queue_blocked;
+    private volatile String super_panorama_status = null;
+
+    public String getSuperPanoramaStatus() {
+        return super_panorama_status;
+    }
 
     static class Request {
         enum Type {
@@ -145,7 +149,6 @@ public class ImageSaver extends Thread {
         float camera_view_angle_y; // used for panorama
         int super_panorama_cols; // used for super panorama
         int super_panorama_rows; // used for super panorama
-        float super_panorama_resolution_scale = 1.0f; // used for super panorama
         final List<File> tile_jpeg_files = new ArrayList<>(); // disk-spilled temp files for panorama tiles (0 MB ART heap & 0 MB RAM)
         final boolean is_front_facing;
         boolean mirror;
@@ -294,7 +297,6 @@ public class ImageSaver extends Thread {
                     this.sample_factor);
             copied.super_panorama_cols = this.super_panorama_cols;
             copied.super_panorama_rows = this.super_panorama_rows;
-            copied.super_panorama_resolution_scale = this.super_panorama_resolution_scale;
             copied.tile_jpeg_files.addAll(this.tile_jpeg_files);
             return copied;
         }
@@ -1758,141 +1760,110 @@ public class ImageSaver extends Thread {
 
             long time_s = System.currentTimeMillis();
 
-            if( request.super_panorama_cols > 0 ) {
-                request.panorama_dir_left_to_right = true;
-            }
+            final boolean is_super_panorama = (request.super_panorama_cols > 1 && request.super_panorama_rows > 1);
+            // Both Super Panorama and standard 1D Panorama use the 3D spherical gyro stitcher, which levels
+            // in 3D space using gyro rotation matrices; skip post-stitch auto-stabilise to avoid allocating a second full-res bitmap.
+            request.do_auto_stabilise = false;
             if( MyDebug.LOG )
-                Log.d(TAG, "panorama_dir_left_to_right: " + request.panorama_dir_left_to_right);
-            if( !request.panorama_dir_left_to_right ) {
-                Collections.reverse(request.jpeg_images);
-                if( !request.tile_jpeg_files.isEmpty() ) {
-                    Collections.reverse(request.tile_jpeg_files);
-                }
-                // shouldn't use gyro_rotation_matrix from this point, but keep in sync with jpeg_images just in case
-                Collections.reverse(request.gyro_rotation_matrix);
-            }
+                Log.d(TAG, "panorama_dir_left_to_right: " + request.panorama_dir_left_to_right + " is_super_panorama: " + is_super_panorama);
 
             final byte [] first_exif_jpeg = request.getJpegImage(0);
 
             Bitmap panorama;
             try {
-                if( request.super_panorama_cols > 1 && request.super_panorama_rows > 1 ) {
-                    // Stream Super Panorama 1 JPEG tile at a time directly from cache temp files (0 MB ART heap!)
-                    final int exif_orientation = ImageUtils.getExifOrientation(first_exif_jpeg);
-                    try {
-                        final Request f_req = request;
-                        PanoramaProcessor.SuperPanoramaTileSource tile_source = new PanoramaProcessor.SuperPanoramaTileSource() {
-                            @Override
-                            public int count() {
-                                return f_req.jpeg_images.size();
-                            }
-
-                            @Override
-                            public Bitmap loadTile(int index) {
-                                Bitmap bmp;
-                                File tile_file = f_req.getTileJpegFile(index);
-                                if( tile_file != null && tile_file.exists() ) {
-                                    bmp = ImageUtils.loadBitmap(tile_file, false, f_req.sample_factor);
-                                }
-                                else {
-                                    byte [] data = f_req.getJpegImage(index);
-                                    if( data == null )
-                                        return null;
-                                    bmp = ImageUtils.loadBitmap(data, false, f_req.sample_factor);
-                                }
-                                if( bmp != null ) {
-                                    bmp = ImageUtils.rotateForOrientation(bmp, exif_orientation);
-                                }
-                                return bmp;
-                            }
-
-                            @Override
-                            public void releaseTile(int index) {
-                                f_req.releaseTileJpeg(index);
-                            }
-                        };
-                        panorama = panoramaProcessor.superPanoramaSource(
-                                tile_source,
-                                request.gyro_rotation_matrix,
-                                MyApplicationInterface.getSuperPanoramaPicsPerScreen(),
-                                request.camera_view_angle_x,
-                                request.camera_view_angle_y,
-                                request.panorama_crop,
-                                request.super_panorama_cols,
-                                request.super_panorama_rows,
-                                request.super_panorama_resolution_scale);
-                    }
-                    catch(PanoramaProcessorException e) {
-                        MyDebug.logStackTrace(TAG, "PanoramaProcessorException from superPanoramaSource", e);
-                        if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP || e.getCode() == PanoramaProcessorException.INVALID_N_IMAGES ) {
-                            main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
-                            Log.e(TAG, "super panorama failed: " + e.getCode());
-                            System.gc();
-                            main_activity.savingImage(false);
-                            return false;
+                // Stream both 2D Super Panorama and 1D Panorama 1 JPEG tile at a time directly from cache temp files
+                // through the advanced multi-core spherical stitcher (Harris+RANSAC+TPS, photometric equalization,
+                // chromatic aberration removal, and gentle edge-preserving denoising).
+                final int exif_orientation = ImageUtils.getExifOrientation(first_exif_jpeg);
+                super_panorama_status = "Starting";
+                try {
+                    final Request f_req = request;
+                    PanoramaProcessor.SuperPanoramaTileSource tile_source = new PanoramaProcessor.SuperPanoramaTileSource() {
+                        @Override
+                        public int count() {
+                            return f_req.jpeg_images.size();
                         }
-                        else {
-                            throw new RuntimeException();
+
+                        @Override
+                        public Bitmap loadTile(int index) {
+                            Bitmap bmp;
+                            File tile_file = f_req.getTileJpegFile(index);
+                            if( tile_file != null && tile_file.exists() ) {
+                                bmp = ImageUtils.loadBitmap(tile_file, false, f_req.sample_factor);
+                            }
+                            else {
+                                byte [] data = f_req.getJpegImage(index);
+                                if( data == null )
+                                    return null;
+                                bmp = ImageUtils.loadBitmap(data, false, f_req.sample_factor);
+                            }
+                            if( bmp != null ) {
+                                bmp = ImageUtils.rotateForOrientation(bmp, exif_orientation);
+                            }
+                            return bmp;
                         }
+
+                        @Override
+                        public void releaseTile(int index) {
+                            f_req.releaseTileJpeg(index);
+                        }
+                    };
+
+                    final int grid_cols;
+                    final int grid_rows;
+                    final float effective_pics_per_screen;
+                    final boolean dir_left_to_right;
+                    if( is_super_panorama ) {
+                        grid_cols = request.super_panorama_cols;
+                        grid_rows = request.super_panorama_rows;
+                        effective_pics_per_screen = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(
+                                request.camera_view_angle_x, request.camera_view_angle_y);
+                        dir_left_to_right = true;
                     }
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "panorama performance: time after creating super panorama image: " + (System.currentTimeMillis() - time_s));
+                    else {
+                        grid_cols = request.jpeg_images.size();
+                        grid_rows = 1;
+                        float cam_y = request.camera_view_angle_y;
+                        float target_angle_deg = main_activity.getApplicationInterface().getPanoramaMaxAnglePref();
+                        float nom_step = cam_y / MyApplicationInterface.getPanoramaPicsPerScreen();
+                        int total_steps = Math.max(1, Math.round(target_angle_deg / Math.max(1.0f, nom_step)));
+                        float step_deg = target_angle_deg / total_steps;
+                        effective_pics_per_screen = (step_deg > 1.0e-3f && cam_y > 1.0e-3f)
+                                ? (cam_y / step_deg)
+                                : MyApplicationInterface.getPanoramaPicsPerScreen();
+                        dir_left_to_right = request.panorama_dir_left_to_right;
                     }
+
+                    panorama = panoramaProcessor.superPanoramaSource(
+                            tile_source,
+                            request.gyro_rotation_matrix,
+                            effective_pics_per_screen,
+                            request.camera_view_angle_x,
+                            request.camera_view_angle_y,
+                            request.panorama_crop,
+                            grid_cols,
+                            grid_rows,
+                            1.0f,
+                            request.is_front_facing,
+                            dir_left_to_right,
+                            stage -> super_panorama_status = stage);
                 }
-                else {
-                    List<byte []> resolved_jpegs = new ArrayList<>(request.jpeg_images.size());
-                    for(int i=0;i<request.jpeg_images.size();i++) {
-                        resolved_jpegs.add(request.getJpegImage(i));
-                    }
-                    request.cleanupTileFiles();
-
-                    // need all to be mutable - n.b., in practice setting to -1
-                    // doesn't cause a problem on some devices e.g. Galaxy S24+ because the bitmaps may be made
-                    // mutable in rotateForExif, but this can be reproduced on on emulator at least
-                    List<Bitmap> bitmaps = ImageUtils.loadBitmaps(resolved_jpegs, -2, request.sample_factor);
-                    resolved_jpegs.clear();
-                    if( bitmaps == null ) {
-                        if( MyDebug.LOG )
-                            Log.e(TAG, "failed to load bitmaps");
+                catch(PanoramaProcessorException e) {
+                    super_panorama_status = null;
+                    MyDebug.logStackTrace(TAG, "PanoramaProcessorException from superPanoramaSource", e);
+                    if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP || e.getCode() == PanoramaProcessorException.INVALID_N_IMAGES ) {
+                        main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
+                        Log.e(TAG, "panorama failed: " + e.getCode());
+                        System.gc();
                         main_activity.savingImage(false);
                         return false;
                     }
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "panorama performance: time after decompressing base exposures: " + (System.currentTimeMillis() - time_s));
+                    else {
+                        throw new RuntimeException();
                     }
-
-                    // rotate the bitmaps if necessary for exif tags
-                    for(int i=0;i<bitmaps.size();i++) {
-                        Bitmap bitmap = bitmaps.get(i);
-                        bitmap = ImageUtils.rotateForExif(bitmap, first_exif_jpeg);
-                        bitmaps.set(i, bitmap);
-                    }
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "panorama performance: time after rotating for exif: " + (System.currentTimeMillis() - time_s));
-                    }
-
-                    try {
-                        panorama = panoramaProcessor.panorama(bitmaps, MyApplicationInterface.getPanoramaPicsPerScreen(), request.camera_view_angle_y, request.panorama_crop, request.super_panorama_cols, request.super_panorama_rows);
-                    }
-                    catch(PanoramaProcessorException e) {
-                        MyDebug.logStackTrace(TAG, "PanoramaProcessorException from panorama", e);
-                        if( e.getCode() == PanoramaProcessorException.UNEQUAL_SIZES || e.getCode() == PanoramaProcessorException.FAILED_TO_CROP ) {
-                            main_activity.getPreview().showToast(null, R.string.failed_to_process_panorama);
-                            Log.e(TAG, "panorama failed: " + e.getCode());
-                            bitmaps.clear();
-                            System.gc();
-                            main_activity.savingImage(false);
-                            return false;
-                        }
-                        else {
-                            // throw RuntimeException, as we shouldn't ever get the error INVALID_N_IMAGES, if we do it's a programming error
-                            throw new RuntimeException();
-                        }
-                    }
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "panorama performance: time after creating panorama image: " + (System.currentTimeMillis() - time_s));
-                    }
-                    bitmaps.clear();
+                }
+                if( MyDebug.LOG ) {
+                    Log.d(TAG, "panorama performance: time after creating panorama image: " + (System.currentTimeMillis() - time_s));
                 }
             }
             finally {
@@ -1906,7 +1877,13 @@ public class ImageSaver extends Thread {
 
             if( MyDebug.LOG )
                 Log.d(TAG, "save panorama image");
-            success = saveSingleImageNow(request, first_exif_jpeg, panorama, pano_suffix, true, true, true, true);
+            super_panorama_status = "Saving";
+            try {
+                success = saveSingleImageNow(request, first_exif_jpeg, panorama, pano_suffix, true, true, true, true);
+            }
+            finally {
+                super_panorama_status = null;
+            }
             if( MyDebug.LOG && !success )
                 Log.e(TAG, "saveSingleImageNow failed for panorama image");
             panorama.recycle();
@@ -2523,7 +2500,8 @@ public class ImageSaver extends Thread {
                 float ax = request.camera_view_angle_x;
                 float ay = request.camera_view_angle_y;
                 float horiz_fov = (ax > 0.0f && ay > 0.0f) ? Math.min(ax, ay) : main_activity.getPreview().getEffectiveViewAngleY(false);
-                float angle_per_col = horiz_fov / MyApplicationInterface.getSuperPanoramaPicsPerScreen();
+                float super_pics_per_screen = MyApplicationInterface.computeSuperPanoramaPicsPerScreen(ax, ay);
+                float angle_per_col = horiz_fov / super_pics_per_screen;
                 total_angle = Math.min(360.0f, horiz_fov + angle_per_col * (request.super_panorama_cols - 1));
             }
             else {

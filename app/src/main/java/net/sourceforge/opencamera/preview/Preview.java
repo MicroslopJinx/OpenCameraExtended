@@ -5565,6 +5565,30 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
     }
 
+    /** Explicitly sets auto-exposure lock if supported by the current camera.
+     *  @return true if the lock state actually changed.
+     */
+    public boolean setExposureLock(boolean lock) {
+        if( camera_controller == null || !is_exposure_lock_supported || is_exposure_locked == lock ) {
+            return false;
+        }
+        is_exposure_locked = lock;
+        camera_controller.setAutoExposureLock(is_exposure_locked);
+        return true;
+    }
+
+    /** Explicitly sets auto-white-balance lock if supported by the current camera.
+     *  @return true if the lock state actually changed.
+     */
+    public boolean setWhiteBalanceLock(boolean lock) {
+        if( camera_controller == null || !is_white_balance_lock_supported || is_white_balance_locked == lock ) {
+            return false;
+        }
+        is_white_balance_locked = lock;
+        camera_controller.setAutoWhiteBalanceLock(is_white_balance_locked);
+        return true;
+    }
+
     /** User has clicked the "take picture" button (or equivalent GUI operation).
      * @param photo_snapshot If true, then the user has requested taking a photo whilst video
      *                       recording. If false, either take a photo or start/stop video depending
@@ -7858,24 +7882,28 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
     }
 
-    /** Returns the horizontal angle of view in degrees taking current zoom ratio into account.
+    /** Returns the horizontal angle of view in degrees taking current zoom ratio into account
+     *  (including ultrawide zoom ratios < 1.0x on Android 11+ CONTROL_ZOOM_RATIO multi-camera setups).
      */
     public float getEffectiveViewAngleX(boolean for_preview) {
         float unzoomed_angle = getViewAngleX(for_preview);
         float zoom_ratio = getZoomRatio();
-        if( zoom_ratio <= 1.0f )
+        if( zoom_ratio <= 0.0f || Math.abs(zoom_ratio - 1.0f) < 1.0e-4f )
             return unzoomed_angle;
-        return (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+        float eff = (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+        return Math.min(170.0f, eff);
     }
 
-    /** Returns the vertical angle of view in degrees taking current zoom ratio into account.
+    /** Returns the vertical angle of view in degrees taking current zoom ratio into account
+     *  (including ultrawide zoom ratios < 1.0x on Android 11+ CONTROL_ZOOM_RATIO multi-camera setups).
      */
     public float getEffectiveViewAngleY(boolean for_preview) {
         float unzoomed_angle = getViewAngleY(for_preview);
         float zoom_ratio = getZoomRatio();
-        if( zoom_ratio <= 1.0f )
+        if( zoom_ratio <= 0.0f || Math.abs(zoom_ratio - 1.0f) < 1.0e-4f )
             return unzoomed_angle;
-        return (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+        float eff = (float) Math.toDegrees(2.0 * Math.atan(Math.tan(Math.toRadians(unzoomed_angle) / 2.0) / zoom_ratio));
+        return Math.min(170.0f, eff);
     }
 
     public List<CameraController.Size> getSupportedPreviewSizes() {

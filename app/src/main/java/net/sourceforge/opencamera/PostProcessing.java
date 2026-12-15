@@ -249,15 +249,30 @@ public class PostProcessing {
             }
         }
         if( bitmap != null ) {
-            Matrix matrix = new Matrix();
-            matrix.preScale(-1.0f, 1.0f);
             int width = bitmap.getWidth();
             int height = bitmap.getHeight();
-            Bitmap new_bitmap = Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true);
-            // careful, as new_bitmap is sometimes not a copy!
-            if( new_bitmap != bitmap ) {
-                bitmap.recycle();
-                bitmap = new_bitmap;
+            if( bitmap.isMutable() ) {
+                // Flip in-place row-by-row with zero extra bitmap allocation (safe for 100-150 MP panoramas)
+                int [] row = new int[width];
+                for(int y = 0; y < height; y++) {
+                    bitmap.getPixels(row, 0, width, 0, y, width, 1);
+                    for(int l = 0, r = width - 1; l < r; l++, r--) {
+                        int tmp = row[l];
+                        row[l] = row[r];
+                        row[r] = tmp;
+                    }
+                    bitmap.setPixels(row, 0, width, 0, y, width, 1);
+                }
+            }
+            else {
+                Matrix matrix = new Matrix();
+                matrix.preScale(-1.0f, 1.0f);
+                Bitmap new_bitmap = Bitmap.createBitmap(bitmap, 0, 0, width, height, matrix, true);
+                // careful, as new_bitmap is sometimes not a copy!
+                if( new_bitmap != bitmap ) {
+                    bitmap.recycle();
+                    bitmap = new_bitmap;
+                }
             }
             if( MyDebug.LOG )
                 Log.d(TAG, "bitmap is mutable?: " + bitmap.isMutable());

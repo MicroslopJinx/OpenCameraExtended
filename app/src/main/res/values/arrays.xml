@@ -1018,20 +1018,6 @@
         <item>3x5</item>
         <item>5x5</item>
     </string-array>
-    <string-array name="preference_super_panorama_resolution_entries" xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
-        <item>Auto (Max System RAM)</item>
-        <item>Standard (1x)</item>
-        <item>High (1.5x)</item>
-        <item>Ultra (2x)</item>
-        <item>Extreme (2.5x)</item>
-    </string-array>
-    <string-array name="preference_super_panorama_resolution_values">
-        <item>auto</item>
-        <item>1.0</item>
-        <item>1.5</item>
-        <item>2.0</item>
-        <item>2.5</item>
-    </string-array>
     <string-array name="preference_immersive_mode_entries">
         <item>@string/preference_immersive_mode_off</item>
         <item>@string/preference_immersive_mode_navigation</item>

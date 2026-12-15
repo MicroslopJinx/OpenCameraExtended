@@ -2196,16 +2196,26 @@ public class DrawPreview {
                     }
                 }
             }
-            else if( image_queue_full ) {
-                // still display this message even when preview is paused, to make it clear why user can't take more photos
-                // yet
-                if( ((int)(time_ms / 500)) % 2 == 0 ) {
+            else {
+                String super_pano_status = applicationInterface.getImageSaver().getSuperPanoramaStatus();
+                if( super_pano_status != null ) {
                     p.setTextSize(14 * scale_font + 0.5f); // convert sp to pixels
                     p.setTextAlign(Paint.Align.CENTER);
                     int pixels_offset_y = 2 * text_y; // avoid overwriting the zoom
-                    int n_images_to_save = applicationInterface.getImageSaver().getNRealImagesToSave();
-                    String string = getContext().getResources().getString(R.string.processing) + " (" + n_images_to_save + " " + getContext().getResources().getString(R.string.remaining) + ")";
+                    String string = getContext().getResources().getString(R.string.processing) + " (" + super_pano_status + ")";
                     applicationInterface.drawTextWithBackground(canvas, p, string, Color.LTGRAY, Color.BLACK, canvas.getWidth() / 2, text_base_y - pixels_offset_y);
+                }
+                else if( image_queue_full ) {
+                    // still display this message even when preview is paused, to make it clear why user can't take more photos
+                    // yet
+                    if( ((int)(time_ms / 500)) % 2 == 0 ) {
+                        p.setTextSize(14 * scale_font + 0.5f); // convert sp to pixels
+                        p.setTextAlign(Paint.Align.CENTER);
+                        int pixels_offset_y = 2 * text_y; // avoid overwriting the zoom
+                        int n_images_to_save = applicationInterface.getImageSaver().getNRealImagesToSave();
+                        String string = getContext().getResources().getString(R.string.processing) + " (" + n_images_to_save + " " + getContext().getResources().getString(R.string.remaining) + ")";
+                        applicationInterface.drawTextWithBackground(canvas, p, string, Color.LTGRAY, Color.BLACK, canvas.getWidth() / 2, text_base_y - pixels_offset_y);
+                    }
                 }
             }
 
@@ -3169,12 +3179,14 @@ public class DrawPreview {
                 p.setColor(Color.WHITE);
                 drawGyroSpot(canvas, 0.0f, 0.0f, -1.0f, 0.0f, 48, true); // draw spot for the centre of the screen, to help the user orient the device
 
+                final boolean is_front_facing = camera_controller.getFacing() == CameraController.Facing.FACING_FRONT;
                 boolean show_upright_warning = false;
                 for(float [] gyro_direction : gyro_directions) {
                     gyroSensor.getRelativeInverseVector(transformed_gyro_direction, gyro_direction);
                     gyroSensor.getRelativeInverseVector(transformed_gyro_direction_up, gyro_direction_up);
 
-                    // Map local device sensor axes (+X right, +Y top, -Z out back camera) to canvas (+X right, +Y down)
+                    // Map local device sensor axes (+X right, +Y top, -Z back / +Z front) to canvas (+X right, +Y down).
+                    // Note: front camera preview is mirrored horizontally like a mirror, so +X_dev still maps to screen right.
                     float cam_right, cam_down;
                     if( system_orientation_portrait ) {
                         cam_right = transformed_gyro_direction[0];
@@ -3188,7 +3200,7 @@ public class DrawPreview {
                         cam_right = -transformed_gyro_direction[1];
                         cam_down = -transformed_gyro_direction[0];
                     }
-                    float cam_forward = -transformed_gyro_direction[2];
+                    float cam_forward = is_front_facing ? transformed_gyro_direction[2] : -transformed_gyro_direction[2];
 
                     float distance_x, distance_y;
                     if( cam_forward > 1.0e-3f ) {

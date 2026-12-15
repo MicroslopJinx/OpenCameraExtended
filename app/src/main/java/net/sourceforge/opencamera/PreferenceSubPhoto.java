@@ -261,10 +261,6 @@ public class PreferenceSubPhoto extends PreferenceSubScreen {
             pref = findPreference("preference_super_panorama_grid");
             if( pref != null )
                 pg.removePreference(pref);
-
-            pref = findPreference("preference_super_panorama_resolution");
-            if( pref != null )
-                pg.removePreference(pref);
         }
 
         if( !using_android_l ) {

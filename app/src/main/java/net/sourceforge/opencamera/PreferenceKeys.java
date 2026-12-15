@@ -107,8 +107,6 @@ public class PreferenceKeys {
 
     public static final String SuperPanoramaGridPreferenceKey = "preference_super_panorama_grid";
 
-    public static final String SuperPanoramaResolutionPreferenceKey = "preference_super_panorama_resolution";
-
     public static final String ExpoBracketingNImagesPreferenceKey = "preference_expo_bracketing_n_images";
 
     public static final String ExpoBracketingStopsPreferenceKey = "preference_expo_bracketing_stops";

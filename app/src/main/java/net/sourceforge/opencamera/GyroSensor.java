@@ -20,6 +20,7 @@ public class GyroSensor implements SensorEventListener {
     final private Sensor mSensorAccel;
 
     private boolean is_recording;
+    private boolean is_front_facing;
     private long timestamp;
 
     private static final float NS2S = 1.0f / 1000000000.0f;
@@ -198,6 +199,14 @@ public class GyroSensor implements SensorEventListener {
             is_recording = false;
             timestamp = 0;
         }
+    }
+
+    void setFrontFacing(boolean is_front_facing) {
+        this.is_front_facing = is_front_facing;
+    }
+
+    public boolean isFrontFacing() {
+        return this.is_front_facing;
     }
 
     public boolean isRecording() {
@@ -587,13 +596,13 @@ public class GyroSensor implements SensorEventListener {
                         float effectiveUprightTol = (targetCallback == null) ? (this.uprightAngleTol * 2.0f) : this.uprightAngleTol;
                         if( roll_angle > effectiveUprightTol ) {
                             float dot = cross_x * targetVector[0] + cross_y * targetVector[1] + cross_z * targetVector[2];
-                            is_upright = (dot < 0) ? 1 : -1;
+                            is_upright = (is_front_facing ? (dot > 0) : (dot < 0)) ? 1 : -1;
                         }
                     }
                 }
 
-                // Always compute forward camera vector (-Z in device space) regardless of upright vector branch
-                setVector(inVector, 0.0f, 0.0f, -1.0f); // vector pointing behind the device's screen
+                // Always compute forward camera vector (-Z out back camera, +Z out front camera)
+                setVector(inVector, 0.0f, 0.0f, is_front_facing ? 1.0f : -1.0f);
                 transformVector(tempVector, currentRotationMatrix, inVector);
 
                 float cos_angle = tempVector[0] * targetVector[0] + tempVector[1] * targetVector[1] + tempVector[2] * targetVector[2];

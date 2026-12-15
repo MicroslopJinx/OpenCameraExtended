@@ -13,6 +13,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import android.app.ActivityManager;
 import android.content.Context;
@@ -2806,6 +2811,10 @@ public class PanoramaProcessor {
         }
     }
 
+    public interface SuperPanoramaProgressListener {
+        void onProgress(String stage);
+    }
+
     /** True off-heap native memory buffer (0 bytes on the 512MB ART Java heap!).
      *  Note: On Android ART, ByteBuffer.allocateDirect() allocates a non-movable Java byte[] inside the ART Java heap
      *  via VMRuntime.newNonMovableArray(), causing OutOfMemoryError on large panoramas.
@@ -2909,8 +2918,8 @@ public class PanoramaProcessor {
     }
 
     /** Computes safe native off-heap Super Panorama canvas pixel budget from physical & available system RAM.
-     *  With 4-byte/pixel ARGB_8888 SharedMemory slabs (0 MB ART Java heap) + synchronous per-slab unmap during
-     *  handoff to demand-paged 4-byte native Bitmap, peak physical RSS is ~4.5 bytes/pixel (budgeted conservatively at 6 B/px).
+     *  Conservatively budgeted to stay within fast physical RAM without triggering zRAM swap thrashing or
+     *  prolonged thermal throttling during multi-tile stitching and final Bitmap/JPEG handoff.
      */
     public static long computeSuperPanoramaMaxCanvasPixels(long total_mem_bytes, long avail_mem_bytes, boolean low_memory) {
         return computeSuperPanoramaMaxCanvasPixels(total_mem_bytes, avail_mem_bytes, low_memory, 0L);
@@ -2921,9 +2930,9 @@ public class PanoramaProcessor {
             return 36_000_000L;
         }
         final long MB = 1024L * 1024L;
-        long reserve_bytes = 1200L * MB; // leave >= 1.2 GB untouched OS headroom
-        long from_avail = (avail_mem_bytes > reserve_bytes) ? ((avail_mem_bytes - reserve_bytes) * 60L / 100L) : 0L;
-        long from_total = (total_mem_bytes > 0L) ? (total_mem_bytes * 28L / 100L) : 0L;
+        long reserve_bytes = 1500L * MB; // leave >= 1.5 GB untouched OS & page-cache headroom to avoid zRAM thrashing
+        long from_avail = (avail_mem_bytes > reserve_bytes) ? ((avail_mem_bytes - reserve_bytes) * 35L / 100L) : 0L;
+        long from_total = (total_mem_bytes > 0L) ? (total_mem_bytes * 12L / 100L) : 0L;
         long budget_bytes;
         if( avail_mem_bytes > 0L && total_mem_bytes > 0L ) {
             budget_bytes = Math.min(from_total, from_avail);
@@ -2932,15 +2941,37 @@ public class PanoramaProcessor {
             budget_bytes = from_total / 2L;
         }
         else {
-            budget_bytes = 432L * MB; // fallback 72 MP
+            budget_bytes = 480L * MB; // fallback 60 MP
         }
         if( tile_reserve_bytes > 0L ) {
-            budget_bytes = Math.max(216L * MB, budget_bytes - tile_reserve_bytes);
+            budget_bytes = Math.max(288L * MB, budget_bytes - tile_reserve_bytes);
         }
-        // ~6 bytes/pixel conservatively covers 4-byte ARGB_8888 SharedMemory slabs + incremental 32MB slab handoff to demand-paged 4-byte Bitmap
+        // 6 bytes/pixel safely covers 4B/px ARGB_8888 off-heap slabs plus progressive slab-by-slab unmapping
+        // into the final Bitmap (~4.2B/px actual peak physical RSS) with comfortable headroom against zRAM swap
         long max_pixels = budget_bytes / 6L;
-        // Cap at 400 MP (1.6 GB ARGB_8888 Bitmap), safely below Integer.MAX_VALUE / 4 (~536 MP) so Bitmap.getByteCount() never overflows int32
-        return Math.max(36_000_000L, Math.min(400_000_000L, max_pixels));
+        // Cap at 150 MP (~600 MB ARGB_8888 Bitmap) so large 4x4/5x5 grids preserve full native tile resolution
+        return Math.max(36_000_000L, Math.min(150_000_000L, max_pixels));
+    }
+
+    /** Computes proportional spherical angular padding (in radians) around tile bounds.
+     *  Tighter on telephoto (3.5 deg) than wide/ultrawide (5.0 deg) so center-outward drift has ample
+     *  margin without wasting 35-50% of the canvas pixel budget on blank border that gets cropped away.
+     */
+    public static double computeSuperPanoramaAngularPaddingRad(double fov_x_rad, double fov_y_rad) {
+        double short_fov = Math.min(fov_x_rad, fov_y_rad);
+        return Math.max(Math.toRadians(3.5), Math.min(Math.toRadians(5.0), 0.16 * short_fov));
+    }
+
+    /** Computes the true angular sensor pixel density (pixels/radian) for an equirectangular canvas.
+     *  Pinhole focal length f_cam only matches pixel density at the dead center pixel (theta=0),
+     *  undersampling the rest of wide/ultrawide rectilinear tiles where density grows as 1/cos^2(theta).
+     *  Using the denser axis's average pixels-per-radian preserves real sensor detail across the frame.
+     */
+    public static double computeSuperPanoramaSensorDensity(int bitmap_width, int bitmap_height,
+                                                           double f_cam, double fov_x_rad, double fov_y_rad) {
+        double f_x = (fov_x_rad > 1.0e-4) ? (bitmap_width / fov_x_rad) : f_cam;
+        double f_y = (fov_y_rad > 1.0e-4) ? (bitmap_height / fov_y_rad) : f_cam;
+        return Math.max(f_cam, Math.max(f_x, f_y));
     }
 
     private long querySystemMaxCanvasPixels(long tile_reserve_bytes) {
@@ -2963,26 +2994,595 @@ public class PanoramaProcessor {
                 MyDebug.logStackTrace(TAG, "failed to query MemoryInfo for Super Panorama", e);
             }
         }
-        return 120_000_000L;
+        return 90_000_000L;
     }
 
-    // Precomputed 257x4 fixed-point (scale=1024) Catmull-Rom (a=-0.5) bicubic sharpening spline weights
-    private static final int [] BICUBIC_LUT = new int[257 * 4];
-    static {
-        for(int s = 0; s <= 256; s++) {
-            float t = s / 256.0f;
-            float t2 = t * t;
-            float t3 = t2 * t;
-            int w0 = Math.round((-0.5f * t + t2 - 0.5f * t3) * 1024.0f);
-            int w2 = Math.round((0.5f * t + 2.0f * t2 - 1.5f * t3) * 1024.0f);
-            int w3 = Math.round((-0.5f * t2 + 0.5f * t3) * 1024.0f);
-            int w1 = 1024 - w0 - w2 - w3; // exact partition of unity (sum == 1024)
-            int base = s << 2;
-            BICUBIC_LUT[base] = w0;
-            BICUBIC_LUT[base + 1] = w1;
-            BICUBIC_LUT[base + 2] = w2;
-            BICUBIC_LUT[base + 3] = w3;
+    /** Fast packed 2x2 bilinear RGB interpolation with half-up rounding and zero 32-bit overflow.
+     *  fx and fy must be in [0, 256]. Returns packed 0x00RRGGBB.
+     */
+    public static int bilinearSamplePackedRgb(int c00, int c10, int c01, int c11, int fx, int fy) {
+        int ifx = 256 - fx;
+        int ify = 256 - fy;
+        int rb0 = (((c00 & 0x00FF00FF) * ifx + (c10 & 0x00FF00FF) * fx + 0x00800080) >>> 8) & 0x00FF00FF;
+        int g0  = (((c00 & 0x0000FF00) * ifx + (c10 & 0x0000FF00) * fx + 0x00008000) >>> 8) & 0x0000FF00;
+        int rb1 = (((c01 & 0x00FF00FF) * ifx + (c11 & 0x00FF00FF) * fx + 0x00800080) >>> 8) & 0x00FF00FF;
+        int g1  = (((c01 & 0x0000FF00) * ifx + (c11 & 0x0000FF00) * fx + 0x00008000) >>> 8) & 0x0000FF00;
+        int rb  = ((rb0 * ify + rb1 * fy + 0x00800080) >>> 8) & 0x00FF00FF;
+        int g   = ((g0  * ify + g1  * fy + 0x00008000) >>> 8) & 0x0000FF00;
+        return rb | g;
+    }
+
+    /** Runs {@code worker_body} across up to {@code n_workers} threads (n_workers-1 pool threads + caller thread)
+     *  and waits for completion, rethrowing any worker failure.
+     */
+    private static void runParallel(ExecutorService pool, int n_workers, Runnable worker_body) {
+        if( n_workers <= 1 || pool == null ) {
+            worker_body.run();
+            return;
         }
+        final int bg_tasks = n_workers - 1;
+        final CountDownLatch latch = new CountDownLatch(bg_tasks);
+        final AtomicReference<Throwable> worker_err = new AtomicReference<>();
+        Runnable wrapped = () -> {
+            try {
+                worker_body.run();
+            }
+            catch(Throwable t) {
+                worker_err.compareAndSet(null, t);
+            }
+            finally {
+                latch.countDown();
+            }
+        };
+        for(int k = 0; k < bg_tasks; k++) {
+            pool.execute(wrapped);
+        }
+        try {
+            worker_body.run();
+        }
+        catch(Throwable t) {
+            worker_err.compareAndSet(null, t);
+        }
+        try {
+            latch.await();
+        }
+        catch(InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        Throwable err = worker_err.get();
+        if( err != null ) {
+            if( err instanceof Error ) throw (Error) err;
+            if( err instanceof RuntimeException ) throw (RuntimeException) err;
+            throw new RuntimeException(err);
+        }
+    }
+
+    // Precomputed IEC 61966-2-1 sRGB -> linear-light EOTF table for physically accurate exposure equalization
+    private static final float [] SRGB_TO_LIN = new float[256];
+    static {
+        for(int i = 0; i < 256; i++) {
+            float u = i / 255.0f;
+            SRGB_TO_LIN[i] = (u <= 0.04045f) ? (u / 12.92f) : (float) Math.pow((u + 0.055) / 1.055, 2.4);
+        }
+    }
+
+    private static int linearToSrgbByte(float lin) {
+        if( lin <= 0.0f ) return 0;
+        if( lin >= 1.0f ) return 255;
+        float srgb = (lin <= 0.0031308f) ? (12.92f * lin) : (1.055f * (float) Math.pow(lin, 1.0 / 2.4) - 0.055f);
+        int v = Math.round(srgb * 255.0f);
+        return Math.max(0, Math.min(255, v));
+    }
+
+    /** Builds a 256-entry sRGB LUT applying linear-light exposure gain {@code lin_gain} and gentle tone-curve
+     *  gamma adjustment {@code gamma_adj}, with a C1-smooth highlight shoulder above K=0.78 when brightening
+     *  so bright skies/clouds never hard-clip or shift hue while preserving exact 0->0 and 255->255 endpoints.
+     */
+    public static void buildPhotometricChannelLut(int [] out_lut, float lin_gain, float gamma_adj) {
+        if( Math.abs(lin_gain - 1.0f) <= 1.0e-3f && Math.abs(gamma_adj - 1.0f) <= 1.0e-3f ) {
+            for(int v = 0; v < 256; v++) {
+                out_lut[v] = v;
+            }
+            return;
+        }
+        // Adaptive highlight shoulder knee gives extra HDR highlight headroom when lifting dark-metered sky tiles
+        final float K = (lin_gain > 1.5f) ? Math.max(0.60f, 0.78f - 0.08f * (lin_gain - 1.5f)) : 0.78f;
+        final float H = 1.0f - K;
+        final boolean use_shoulder = (lin_gain > 1.0f);
+        final float M = lin_gain - K;
+        final float a = use_shoulder ? (M / H) : 1.0f;
+        final boolean use_gamma = (Math.abs(gamma_adj - 1.0f) > 1.0e-3f);
+
+        for(int v = 0; v < 256; v++) {
+            float x = SRGB_TO_LIN[v];
+            if( use_gamma && x > 0.0f ) {
+                x = (float) Math.pow(x, gamma_adj);
+            }
+            float y = x * lin_gain;
+            if( use_shoulder && y > K ) {
+                // Rational C1 shoulder mapping [K, lin_gain] -> [K, 1.0] with dy_out/dy = 1 at K and exact 1.0 at x=1.0
+                float t = (y - K) / M;
+                y = K + H * ((a * t) / (1.0f + (a - 1.0f) * t));
+            }
+            out_lut[v] = linearToSrgbByte(y);
+        }
+    }
+
+    /** Builds a center-outward, connectivity-maximizing tile stitching order for a serpentine 2D grid.
+     *  Starting at the center tile halves the maximum drift lever-arm on large grids (e.g. 5x5: 4 hops
+     *  instead of 8) and ensures every non-axis tile overlaps two already-placed orthogonal neighbors.
+     */
+    public static int [] buildCenterOutwardTileOrder(int grid_cols, int grid_rows, int n_tiles) {
+        int [][] grid_to_cap = new int[grid_rows][grid_cols];
+        for(int r = 0; r < grid_rows; r++) {
+            Arrays.fill(grid_to_cap[r], -1);
+        }
+        int total = 0;
+        for(int i = 0; i < n_tiles; i++) {
+            int r = i / grid_cols;
+            int c = (r % 2 == 0) ? (i % grid_cols) : ((grid_cols - 1) - (i % grid_cols));
+            if( r >= 0 && r < grid_rows && c >= 0 && c < grid_cols ) {
+                grid_to_cap[r][c] = i;
+                total++;
+            }
+        }
+        int [] order = new int[total];
+        if( total == 0 ) {
+            return order;
+        }
+
+        double r_mid = (grid_rows - 1) / 2.0;
+        double c_mid = (grid_cols - 1) / 2.0;
+        int start_r = -1, start_c = -1;
+        double best_start_d2 = Double.POSITIVE_INFINITY;
+        for(int r = 0; r < grid_rows; r++) {
+            for(int c = 0; c < grid_cols; c++) {
+                if( grid_to_cap[r][c] < 0 ) continue;
+                double d2 = (r - r_mid) * (r - r_mid) + (c - c_mid) * (c - c_mid);
+                if( d2 < best_start_d2 - 1.0e-9 ) {
+                    best_start_d2 = d2;
+                    start_r = r;
+                    start_c = c;
+                }
+            }
+        }
+
+        boolean [][] placed = new boolean[grid_rows][grid_cols];
+        placed[start_r][start_c] = true;
+        order[0] = grid_to_cap[start_r][start_c];
+
+        for(int step = 1; step < total; step++) {
+            int best_r = -1, best_c = -1;
+            boolean best_conn = false;
+            int best_cheb = Integer.MAX_VALUE;
+            int best_adj = -1;
+            double best_d2 = Double.POSITIVE_INFINITY;
+
+            for(int r = 0; r < grid_rows; r++) {
+                for(int c = 0; c < grid_cols; c++) {
+                    if( grid_to_cap[r][c] < 0 || placed[r][c] ) continue;
+                    int adj = 0;
+                    if( r > 0 && placed[r - 1][c] ) adj++;
+                    if( r + 1 < grid_rows && placed[r + 1][c] ) adj++;
+                    if( c > 0 && placed[r][c - 1] ) adj++;
+                    if( c + 1 < grid_cols && placed[r][c + 1] ) adj++;
+                    boolean conn = (adj > 0);
+                    int cheb = Math.max(Math.abs(r - start_r), Math.abs(c - start_c));
+                    double d2 = (r - r_mid) * (r - r_mid) + (c - c_mid) * (c - c_mid);
+
+                    boolean better = false;
+                    if( best_r < 0 ) {
+                        better = true;
+                    }
+                    else if( conn != best_conn ) {
+                        better = conn;
+                    }
+                    else if( cheb != best_cheb ) {
+                        better = (cheb < best_cheb);
+                    }
+                    else if( adj != best_adj ) {
+                        better = (adj > best_adj);
+                    }
+                    else if( d2 < best_d2 - 1.0e-9 ) {
+                        better = true;
+                    }
+                    if( better ) {
+                        best_r = r;
+                        best_c = c;
+                        best_conn = conn;
+                        best_cheb = cheb;
+                        best_adj = adj;
+                        best_d2 = d2;
+                    }
+                }
+            }
+            placed[best_r][best_c] = true;
+            order[step] = grid_to_cap[best_r][best_c];
+        }
+        return order;
+    }
+
+    /** Computes overlap-gated Signed-Gradient + Luminance ZNCC similarity in [-1, 1] (higher is better).
+     *  Returns {@link Float#NEGATIVE_INFINITY} if overlapping valid samples are below {@code min_overlap_cnt}.
+     *  Unlike raw SAD/unsigned-gradient error, ZNCC is invariant to brightness/exposure differences,
+     *  penalizes opposite-polarity edges, and never rewards sliding into flat/featureless sky regions.
+     */
+    private static float evaluateSignedGradLumZncc(
+            short [] t_lum, short [] t_gx, short [] t_gy, byte [] t_imask, int tw, int th,
+            short [] c_lum, short [] c_gx, short [] c_gy, byte [] c_imask, int cw, int ch,
+            int ox, int oy, int sample_stride, int min_overlap_cnt,
+            int prior_ox, int prior_oy, int search_rad, float reg_weight) {
+        int y_start = Math.max(1, -oy + 1);
+        int y_end = Math.min(th - 1, ch - 1 - oy);
+        int x_start = Math.max(1, -ox + 1);
+        int x_end = Math.min(tw - 1, cw - 1 - ox);
+        if( y_end - y_start < 4 || x_end - x_start < 4 ) {
+            return Float.NEGATIVE_INFINITY;
+        }
+
+        long sum_tl = 0, sum_cl = 0;
+        long sum_t2 = 0, sum_c2 = 0, sum_tc = 0;
+        long sum_tg2 = 0, sum_cg2 = 0, sum_gdot = 0;
+        int cnt = 0;
+
+        for(int ty_i = y_start; ty_i < y_end; ty_i += sample_stride) {
+            int tro = ty_i * tw;
+            int cro = (ty_i + oy) * cw + ox;
+            for(int tx_i = x_start; tx_i < x_end; tx_i += sample_stride) {
+                int ti = tro + tx_i;
+                int ci = cro + tx_i;
+                if( t_imask[ti] != 0 && c_imask[ci] != 0 ) {
+                    int tl = t_lum[ti];
+                    int cl = c_lum[ci];
+                    sum_tl += tl;
+                    sum_cl += cl;
+                    sum_t2 += tl * tl;
+                    sum_c2 += cl * cl;
+                    sum_tc += tl * cl;
+
+                    int tgx = t_gx[ti], tgy = t_gy[ti];
+                    int cgx = c_gx[ci], cgy = c_gy[ci];
+                    sum_tg2 += tgx * tgx + tgy * tgy;
+                    sum_cg2 += cgx * cgx + cgy * cgy;
+                    sum_gdot += tgx * cgx + tgy * cgy;
+                    cnt++;
+                }
+            }
+        }
+        if( cnt < min_overlap_cnt ) {
+            return Float.NEGATIVE_INFINITY;
+        }
+
+        double inv_cnt = 1.0 / cnt;
+        double var_t = sum_t2 - (double) sum_tl * sum_tl * inv_cnt;
+        double var_c = sum_c2 - (double) sum_cl * sum_cl * inv_cnt;
+        boolean has_lum_var = (var_t > 25.0 * cnt && var_c > 25.0 * cnt);
+        double lncc = 0.0;
+        if( has_lum_var ) {
+            double cov = sum_tc - (double) sum_tl * sum_cl * inv_cnt;
+            lncc = cov / Math.sqrt(var_t * var_c);
+        }
+
+        boolean has_grad_var = (sum_tg2 > 64.0 * cnt && sum_cg2 > 64.0 * cnt);
+        double gncc = 0.0;
+        if( has_grad_var ) {
+            gncc = sum_gdot / Math.sqrt((double) sum_tg2 * (double) sum_cg2);
+        }
+
+        double sim;
+        if( has_grad_var && has_lum_var ) {
+            sim = 0.65 * gncc + 0.35 * lncc;
+        }
+        else if( has_grad_var ) {
+            sim = 0.65 * gncc;
+        }
+        else if( has_lum_var ) {
+            sim = 0.45 * lncc;
+        }
+        else {
+            sim = 0.0;
+        }
+
+        float dist_norm = (Math.abs(ox - prior_ox) + Math.abs(oy - prior_oy)) / (float) Math.max(1, search_rad);
+        return (float) sim - reg_weight * dist_norm;
+    }
+
+    /** Evaluates Signed-Gradient + Luminance ZNCC for a single local patch centered at (kx, ky) vs (cx, cy). */
+    private static float evaluatePatchZncc(
+            short [] t_lum, short [] t_gx, short [] t_gy, int tw, int kx, int ky,
+            short [] c_lum, short [] c_gx, short [] c_gy, int cw, int cx, int cy,
+            int patch_r, int patch_step) {
+        long sum_tl = 0, sum_cl = 0;
+        long sum_t2 = 0, sum_c2 = 0, sum_tc = 0;
+        long sum_tg2 = 0, sum_cg2 = 0, sum_gdot = 0;
+        int cnt = 0;
+
+        for(int py_p = -patch_r; py_p <= patch_r; py_p += patch_step) {
+            int tro = (ky + py_p) * tw + kx;
+            int cro = (cy + py_p) * cw + cx;
+            for(int px_p = -patch_r; px_p <= patch_r; px_p += patch_step) {
+                int ti = tro + px_p;
+                int ci = cro + px_p;
+                int tl = t_lum[ti];
+                int cl = c_lum[ci];
+                sum_tl += tl;
+                sum_cl += cl;
+                sum_t2 += tl * tl;
+                sum_c2 += cl * cl;
+                sum_tc += tl * cl;
+
+                int tgx = t_gx[ti], tgy = t_gy[ti];
+                int cgx = c_gx[ci], cgy = c_gy[ci];
+                sum_tg2 += tgx * tgx + tgy * tgy;
+                sum_cg2 += cgx * cgx + cgy * cgy;
+                sum_gdot += tgx * cgx + tgy * cgy;
+                cnt++;
+            }
+        }
+        if( cnt <= 0 ) {
+            return -1.0f;
+        }
+        double inv_cnt = 1.0 / cnt;
+        double var_t = sum_t2 - (double) sum_tl * sum_tl * inv_cnt;
+        double var_c = sum_c2 - (double) sum_cl * sum_cl * inv_cnt;
+        if( var_t <= 16.0 * cnt || var_c <= 16.0 * cnt || sum_tg2 <= 36.0 * cnt || sum_cg2 <= 36.0 * cnt ) {
+            return -1.0f;
+        }
+        double lncc = (sum_tc - (double) sum_tl * sum_cl * inv_cnt) / Math.sqrt(var_t * var_c);
+        double gncc = sum_gdot / Math.sqrt((double) sum_tg2 * (double) sum_cg2);
+        return (float) (0.60 * gncc + 0.40 * lncc);
+    }
+
+    /** Multi-core fast crop rectangle finder for Super Panorama off-heap slabs.
+     *  When {@code crop == true}, builds a strict all-valid coarse occupancy grid in parallel across all CPU cores,
+     *  runs the O(grid_w * grid_h) monotonic histogram stack (~2ms), then expands all 4 edges outward 1 pixel at
+     *  a time so the resulting rectangle is guaranteed 100% valid (zero black pixels) and pixel-tight.
+     *  Returns {@code int[]{ crop_x0, crop_y0, crop_x1, crop_y1 }}, or {@code null} if no valid region exists.
+     */
+    public static int [] computeSuperPanoramaCropRect(
+            final IntBuffer [] accum_slabs,
+            final int panorama_width,
+            final int panorama_height,
+            final int rows_per_slab,
+            final boolean crop,
+            final ExecutorService worker_pool,
+            final int worker_pool_size) {
+        if( panorama_width <= 0 || panorama_height <= 0 ) {
+            return null;
+        }
+        if( !crop ) {
+            final int [] global_bounds = new int[]{ panorama_width, -1, panorama_height, -1 };
+            final Object merge_lock = new Object();
+            final AtomicInteger next_y = new AtomicInteger(0);
+            final int n_workers = (panorama_height >= 64 && worker_pool != null) ? worker_pool_size : 1;
+            runParallel(worker_pool, n_workers, () -> {
+                int [] row_buf = new int[panorama_width];
+                int cur_slab = -1;
+                IntBuffer slab_buf = null;
+                int l_min_x = panorama_width, l_max_x = -1, l_min_y = panorama_height, l_max_y = -1;
+                while( true ) {
+                    int y0 = next_y.getAndAdd(32);
+                    if( y0 >= panorama_height ) break;
+                    int y1 = Math.min(panorama_height, y0 + 32);
+                    for(int y = y0; y < y1; y++) {
+                        int s_idx = y / rows_per_slab;
+                        if( s_idx != cur_slab ) {
+                            slab_buf = accum_slabs[s_idx].duplicate();
+                            cur_slab = s_idx;
+                        }
+                        slab_buf.position((y % rows_per_slab) * panorama_width);
+                        slab_buf.get(row_buf, 0, panorama_width);
+                        // Scan inward from both edges so interior pixels are skipped completely
+                        int left = 0;
+                        while( left < panorama_width && (row_buf[left] & 0xFF000000) == 0 ) {
+                            left++;
+                        }
+                        if( left < panorama_width ) {
+                            int right = panorama_width - 1;
+                            while( right > left && (row_buf[right] & 0xFF000000) == 0 ) {
+                                right--;
+                            }
+                            if( left < l_min_x ) l_min_x = left;
+                            if( right > l_max_x ) l_max_x = right;
+                            if( y < l_min_y ) l_min_y = y;
+                            if( y > l_max_y ) l_max_y = y;
+                        }
+                    }
+                }
+                if( l_max_x >= l_min_x && l_max_y >= l_min_y ) {
+                    synchronized( merge_lock ) {
+                        if( l_min_x < global_bounds[0] ) global_bounds[0] = l_min_x;
+                        if( l_max_x > global_bounds[1] ) global_bounds[1] = l_max_x;
+                        if( l_min_y < global_bounds[2] ) global_bounds[2] = l_min_y;
+                        if( l_max_y > global_bounds[3] ) global_bounds[3] = l_max_y;
+                    }
+                }
+            });
+            if( global_bounds[1] >= global_bounds[0] && global_bounds[3] >= global_bounds[2] ) {
+                return new int[]{ global_bounds[0], global_bounds[2], global_bounds[1], global_bounds[3] };
+            }
+            return new int[]{ 0, 0, panorama_width - 1, panorama_height - 1 };
+        }
+
+        int min_dim = Math.min(panorama_width, panorama_height);
+        int init_s = (min_dim >= 1024) ? 8 : ((min_dim >= 512) ? 4 : 1);
+
+        for(int attempt = 0; attempt < 2; attempt++) {
+            final int S = (attempt == 0) ? init_s : 1;
+            final int grid_w = panorama_width / S;
+            final int grid_h = panorama_height / S;
+            if( grid_w <= 0 || grid_h <= 0 ) {
+                if( S == 1 ) return null;
+                continue;
+            }
+
+            final byte [] cell_valid = new byte[grid_w * grid_h];
+            final AtomicInteger next_gy = new AtomicInteger(0);
+            final int n_workers = (grid_h >= 16 && worker_pool != null) ? worker_pool_size : 1;
+            final int gy_batch = (S == 1) ? 32 : 4;
+
+            runParallel(worker_pool, n_workers, () -> {
+                int [] row_buf = new int[panorama_width];
+                byte [] row_ok = new byte[grid_w];
+                int cur_slab = -1;
+                IntBuffer slab_buf = null;
+                while( true ) {
+                    int gy0 = next_gy.getAndAdd(gy_batch);
+                    if( gy0 >= grid_h ) break;
+                    int gy1 = Math.min(grid_h, gy0 + gy_batch);
+                    for(int gy = gy0; gy < gy1; gy++) {
+                        Arrays.fill(row_ok, (byte) 1);
+                        int py_base = gy * S;
+                        for(int dy = 0; dy < S; dy++) {
+                            int y = py_base + dy;
+                            int s_idx = y / rows_per_slab;
+                            if( s_idx != cur_slab ) {
+                                slab_buf = accum_slabs[s_idx].duplicate();
+                                cur_slab = s_idx;
+                            }
+                            slab_buf.position((y % rows_per_slab) * panorama_width);
+                            slab_buf.get(row_buf, 0, panorama_width);
+                            if( S == 1 ) {
+                                for(int gx = 0; gx < grid_w; gx++) {
+                                    if( (row_buf[gx] & 0xFF000000) == 0 ) {
+                                        row_ok[gx] = 0;
+                                    }
+                                }
+                            }
+                            else {
+                                for(int gx = 0; gx < grid_w; gx++) {
+                                    if( row_ok[gx] == 0 ) continue;
+                                    int x0 = gx * S;
+                                    for(int dx = 0; dx < S; dx++) {
+                                        if( (row_buf[x0 + dx] & 0xFF000000) == 0 ) {
+                                            row_ok[gx] = 0;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        System.arraycopy(row_ok, 0, cell_valid, gy * grid_w, grid_w);
+                    }
+                }
+            });
+
+            // Monotonic histogram stack over the coarse grid (e.g. 1500x1000 instead of 12000x8000 -> ~64x faster)
+            int [] heights = new int[grid_w];
+            int [] stack = new int[grid_w + 1];
+            long best_area = 0L;
+            int best_gx0 = 0, best_gy0 = 0, best_gx1 = -1, best_gy1 = -1;
+
+            for(int gy = 0; gy < grid_h; gy++) {
+                int ro = gy * grid_w;
+                for(int gx = 0; gx < grid_w; gx++) {
+                    heights[gx] = (cell_valid[ro + gx] != 0) ? (heights[gx] + 1) : 0;
+                }
+                int top = -1;
+                for(int gx = 0; gx <= grid_w; gx++) {
+                    int cur_h = (gx == grid_w) ? 0 : heights[gx];
+                    while( top >= 0 && cur_h < heights[stack[top]] ) {
+                        int h = heights[stack[top--]];
+                        int left = (top < 0) ? 0 : (stack[top] + 1);
+                        int right = gx - 1;
+                        long area = (long) (right - left + 1) * (long) h;
+                        if( area > best_area ) {
+                            best_area = area;
+                            best_gx0 = left;
+                            best_gx1 = right;
+                            best_gy1 = gy;
+                            best_gy0 = gy - h + 1;
+                        }
+                    }
+                    stack[++top] = gx;
+                }
+            }
+
+            if( best_area == 0L ) {
+                if( S == 1 ) return null;
+                continue; // retry exact S=1 if valid region was thinner than S pixels
+            }
+
+            int crop_x0 = best_gx0 * S;
+            int crop_x1 = (best_gx1 + 1) * S - 1;
+            int crop_y0 = best_gy0 * S;
+            int crop_y1 = (best_gy1 + 1) * S - 1;
+
+            // Exact 1-pixel outward edge refinement on all 4 sides (recovers all valid boundary pixels up to S*2)
+            if( S > 1 ) {
+                int max_expand = S * 2;
+                int [] edge_buf = new int[panorama_width];
+
+                for(int step = 0; step < max_expand && crop_y0 > 0; step++) {
+                    int y = crop_y0 - 1;
+                    int span = crop_x1 - crop_x0 + 1;
+                    IntBuffer sb = accum_slabs[y / rows_per_slab].duplicate();
+                    sb.position((y % rows_per_slab) * panorama_width + crop_x0);
+                    sb.get(edge_buf, 0, span);
+                    boolean ok = true;
+                    for(int k = 0; k < span; k++) {
+                        if( (edge_buf[k] & 0xFF000000) == 0 ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if( !ok ) break;
+                    crop_y0--;
+                }
+
+                for(int step = 0; step < max_expand && crop_y1 < panorama_height - 1; step++) {
+                    int y = crop_y1 + 1;
+                    int span = crop_x1 - crop_x0 + 1;
+                    IntBuffer sb = accum_slabs[y / rows_per_slab].duplicate();
+                    sb.position((y % rows_per_slab) * panorama_width + crop_x0);
+                    sb.get(edge_buf, 0, span);
+                    boolean ok = true;
+                    for(int k = 0; k < span; k++) {
+                        if( (edge_buf[k] & 0xFF000000) == 0 ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if( !ok ) break;
+                    crop_y1++;
+                }
+
+                for(int step = 0; step < max_expand && crop_x0 > 0; step++) {
+                    int x = crop_x0 - 1;
+                    boolean ok = true;
+                    for(int y = crop_y0; y <= crop_y1; y++) {
+                        int pk = accum_slabs[y / rows_per_slab].get((y % rows_per_slab) * panorama_width + x);
+                        if( (pk & 0xFF000000) == 0 ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if( !ok ) break;
+                    crop_x0--;
+                }
+
+                for(int step = 0; step < max_expand && crop_x1 < panorama_width - 1; step++) {
+                    int x = crop_x1 + 1;
+                    boolean ok = true;
+                    for(int y = crop_y0; y <= crop_y1; y++) {
+                        int pk = accum_slabs[y / rows_per_slab].get((y % rows_per_slab) * panorama_width + x);
+                        if( (pk & 0xFF000000) == 0 ) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if( !ok ) break;
+                    crop_x1++;
+                }
+            }
+
+            if( crop_x1 <= crop_x0 || crop_y1 <= crop_y0 ) {
+                if( S == 1 ) return null;
+                continue;
+            }
+            return new int[]{ crop_x0, crop_y0, crop_x1, crop_y1 };
+        }
+        return null;
     }
 
     /** Streaming 1-tile-at-a-time entry point for Super Panorama directly from compressed JPEG byte arrays,
@@ -3034,7 +3634,32 @@ public class PanoramaProcessor {
             }
         };
         return renderSuperPanorama(source, gyro_rotation_matrices, panorama_pics_per_screen,
-                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale);
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale, false, true, null);
+    }
+
+    public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
+                                      List<float []> gyro_rotation_matrices,
+                                      float panorama_pics_per_screen,
+                                      float camera_angle_x,
+                                      float camera_angle_y,
+                                      final boolean crop,
+                                      int grid_cols,
+                                      int grid_rows) throws PanoramaProcessorException {
+        return superPanoramaSource(source, gyro_rotation_matrices, panorama_pics_per_screen,
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, 1.0f, null);
+    }
+
+    public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
+                                      List<float []> gyro_rotation_matrices,
+                                      float panorama_pics_per_screen,
+                                      float camera_angle_x,
+                                      float camera_angle_y,
+                                      final boolean crop,
+                                      int grid_cols,
+                                      int grid_rows,
+                                      SuperPanoramaProgressListener progress_listener) throws PanoramaProcessorException {
+        return superPanoramaSource(source, gyro_rotation_matrices, panorama_pics_per_screen,
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, 1.0f, progress_listener);
     }
 
     public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
@@ -3046,11 +3671,57 @@ public class PanoramaProcessor {
                                       int grid_cols,
                                       int grid_rows,
                                       float resolution_scale) throws PanoramaProcessorException {
+        return superPanoramaSource(source, gyro_rotation_matrices, panorama_pics_per_screen,
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale, null);
+    }
+
+    public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
+                                      List<float []> gyro_rotation_matrices,
+                                      float panorama_pics_per_screen,
+                                      float camera_angle_x,
+                                      float camera_angle_y,
+                                      final boolean crop,
+                                      int grid_cols,
+                                      int grid_rows,
+                                      float resolution_scale,
+                                      SuperPanoramaProgressListener progress_listener) throws PanoramaProcessorException {
+        return superPanoramaSource(source, gyro_rotation_matrices, panorama_pics_per_screen,
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale, false, progress_listener);
+    }
+
+    public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
+                                      List<float []> gyro_rotation_matrices,
+                                      float panorama_pics_per_screen,
+                                      float camera_angle_x,
+                                      float camera_angle_y,
+                                      final boolean crop,
+                                      int grid_cols,
+                                      int grid_rows,
+                                      float resolution_scale,
+                                      boolean is_front_facing,
+                                      SuperPanoramaProgressListener progress_listener) throws PanoramaProcessorException {
+        return superPanoramaSource(source, gyro_rotation_matrices, panorama_pics_per_screen,
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale, is_front_facing, true, progress_listener);
+    }
+
+    public Bitmap superPanoramaSource(SuperPanoramaTileSource source,
+                                      List<float []> gyro_rotation_matrices,
+                                      float panorama_pics_per_screen,
+                                      float camera_angle_x,
+                                      float camera_angle_y,
+                                      final boolean crop,
+                                      int grid_cols,
+                                      int grid_rows,
+                                      float resolution_scale,
+                                      boolean is_front_facing,
+                                      boolean panorama_dir_left_to_right,
+                                      SuperPanoramaProgressListener progress_listener) throws PanoramaProcessorException {
         if( source == null || source.count() <= 0 ) {
             throw new PanoramaProcessorException(PanoramaProcessorException.INVALID_N_IMAGES);
         }
         return renderSuperPanorama(source, gyro_rotation_matrices, panorama_pics_per_screen,
-                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale);
+                camera_angle_x, camera_angle_y, crop, grid_cols, grid_rows, resolution_scale,
+                is_front_facing, panorama_dir_left_to_right, progress_listener);
     }
 
     public static float [] buildIdealSuperPanoramaMatrix(double yaw_rad, double pitch_rad) {
@@ -3066,11 +3737,28 @@ public class PanoramaProcessor {
         };
     }
 
-    private static float [] selectTileRotationMatrix(List<float []> gyro_matrices, int index, double ideal_yaw, double ideal_pitch) {
+    /** Converts a device-frame gyro rotation matrix captured with a front-facing camera (+Z forward,
+     *  -X image-right in un-mirrored photo, +Y up) into the equivalent back-camera world frame
+     *  (-Z forward, +X image-right, +Y up) via R_eff = F * R * F where F = diag(-1, +1, -1).
+     */
+    public static float [] convertFrontFacingGyroMatrix(float [] m) {
+        if( m == null || m.length != 9 )
+            return null;
+        return new float[]{
+                 m[0], -m[1],  m[2],
+                -m[3],  m[4], -m[5],
+                 m[6], -m[7],  m[8]
+        };
+    }
+
+    private static float [] selectTileRotationMatrix(List<float []> gyro_matrices, int index, double ideal_yaw, double ideal_pitch, boolean is_front_facing) {
         float [] ideal = buildIdealSuperPanoramaMatrix(ideal_yaw, ideal_pitch);
         if( gyro_matrices != null && index < gyro_matrices.size() ) {
             float [] m = gyro_matrices.get(index);
             if( m != null && m.length == 9 ) {
+                if( is_front_facing ) {
+                    m = convertFrontFacingGyroMatrix(m);
+                }
                 // Forward camera vector (-Z) transformed by m is (-m[2], -m[5], -m[8])
                 float gx = -m[2], gy = -m[5], gz = -m[8];
                 float ix = -ideal[2], iy = -ideal[5], iz = -ideal[8];
@@ -3078,9 +3766,9 @@ public class PanoramaProcessor {
                 if( g_norm > 0.9 && g_norm < 1.1 ) {
                     double dot = (gx * ix + gy * iy + gz * iz) / g_norm;
                     // Use real 3D gyro matrix (capturing exact yaw, pitch & roll at shutter instant)
-                    // when within 12 degrees of grid target; otherwise fall back to ideal grid pose
+                    // when within 18 degrees of grid target; otherwise fall back to ideal grid pose
                     // (e.g. for stationary emulator/unit tests using testForceTargetAchieved).
-                    if( dot >= Math.cos(Math.toRadians(12.0)) ) {
+                    if( dot >= Math.cos(Math.toRadians(18.0)) ) {
                         return m;
                     }
                 }
@@ -3110,8 +3798,8 @@ public class PanoramaProcessor {
         return 1 + q;
     }
 
-    /** Samples anti-aliased luminance of inverse-projected off-heap tile at canvas coordinate (cpx, cpy), or -1 if outside tile. */
-    private static int sampleProjectedTileLum(IntBuffer tile_pixels, int bw, int bh, float half_bw, float half_bh,
+    /** Samples anti-aliased luminance of inverse-projected tile at canvas coordinate (cpx, cpy), or -1 if outside tile. */
+    private static int sampleProjectedTileLum(int [] tile_arr, IntBuffer tile_pixels, int bw, int bh, float half_bw, float half_bh,
                                               float f_cam_f, float [] R,
                                               float [] sin_yaw_tab, float [] cos_yaw_tab,
                                               float [] sin_pitch_tab, float [] cos_pitch_tab,
@@ -3136,10 +3824,19 @@ public class PanoramaProcessor {
         int iy = (int) by;
         int row0 = iy * bw + ix;
         int row1 = row0 + bw;
-        int c00 = tile_pixels.get(row0);
-        int c10 = tile_pixels.get(row0 + 1);
-        int c01 = tile_pixels.get(row1);
-        int c11 = tile_pixels.get(row1 + 1);
+        int c00, c10, c01, c11;
+        if( tile_arr != null ) {
+            c00 = tile_arr[row0];
+            c10 = tile_arr[row0 + 1];
+            c01 = tile_arr[row1];
+            c11 = tile_arr[row1 + 1];
+        }
+        else {
+            c00 = tile_pixels.get(row0);
+            c10 = tile_pixels.get(row0 + 1);
+            c01 = tile_pixels.get(row1);
+            c11 = tile_pixels.get(row1 + 1);
+        }
         int r = (((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF)) >> 2;
         int g = (((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF)) >> 2;
         int b = ((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF)) >> 2;
@@ -3154,13 +3851,18 @@ public class PanoramaProcessor {
                                        final boolean crop,
                                        int grid_cols,
                                        int grid_rows,
-                                       float resolution_scale) throws PanoramaProcessorException {
+                                       float resolution_scale,
+                                       boolean is_front_facing,
+                                       boolean panorama_dir_left_to_right,
+                                       SuperPanoramaProgressListener progress_listener) throws PanoramaProcessorException {
+        final long render_start_ms = System.currentTimeMillis();
         int n_tiles = Math.min(source.count(), grid_cols * grid_rows);
         if( n_tiles <= 0 ) {
             throw new PanoramaProcessorException(PanoramaProcessorException.INVALID_N_IMAGES);
         }
 
-        Bitmap first_bmp = source.loadTile(0);
+        final int [] tile_order = buildCenterOutwardTileOrder(grid_cols, grid_rows, n_tiles);
+        Bitmap first_bmp = source.loadTile(tile_order[0]);
         if( first_bmp == null ) {
             throw new PanoramaProcessorException(PanoramaProcessorException.INVALID_N_IMAGES);
         }
@@ -3189,15 +3891,20 @@ public class PanoramaProcessor {
 
         // Precompute per-tile 3x3 camera-to-world rotation matrices and find tight spherical angular bounds
         float [][] tile_matrices = new float[n_tiles][];
+        double [] tile_ideal_yaw = new double[n_tiles];
         double min_yaw = Double.POSITIVE_INFINITY, max_yaw = Double.NEGATIVE_INFINITY;
         double min_pitch = Double.POSITIVE_INFINITY, max_pitch = Double.NEGATIVE_INFINITY;
+        final double pan_sign_1d = (panorama_dir_left_to_right ? 1.0 : -1.0) * (is_front_facing ? -1.0 : 1.0);
 
         for(int i = 0; i < n_tiles; i++) {
             int r = i / grid_cols;
             int c = (r % 2 == 0) ? (i % grid_cols) : ((grid_cols - 1) - (i % grid_cols));
-            double ideal_yaw = (c - c_mid) * step_angle_x;
-            double ideal_pitch = (r_mid - r) * step_angle_y;
-            float [] R = selectTileRotationMatrix(gyro_rotation_matrices, i, ideal_yaw, ideal_pitch);
+            double ideal_yaw = (grid_rows == 1)
+                    ? (pan_sign_1d * i * step_angle_x)
+                    : (is_front_facing ? -(c - c_mid) * step_angle_x : (c - c_mid) * step_angle_x);
+            double ideal_pitch = (grid_rows == 1) ? 0.0 : ((r_mid - r) * step_angle_y);
+            tile_ideal_yaw[i] = ideal_yaw;
+            float [] R = selectTileRotationMatrix(gyro_rotation_matrices, i, ideal_yaw, ideal_pitch, is_front_facing);
             tile_matrices[i] = R;
 
             for(int sy_i = 0; sy_i <= 4; sy_i++) {
@@ -3226,8 +3933,9 @@ public class PanoramaProcessor {
             }
         }
 
-        // Pad angular bounds by 8 degrees so multi-row alignment drift never clips outer tiles before auto-crop
-        double pad_rad = Math.toRadians(8.0);
+        // Proportional angular padding (3.5..5.0 deg) so alignment drift never clips outer tiles
+        // without wasting a huge fraction of the canvas pixel budget on blank border
+        double pad_rad = computeSuperPanoramaAngularPaddingRad(fov_x_rad, fov_y_rad);
         min_yaw -= pad_rad;
         max_yaw += pad_rad;
         min_pitch = Math.max(-0.49 * Math.PI, min_pitch - pad_rad);
@@ -3238,11 +3946,12 @@ public class PanoramaProcessor {
         double center_yaw = 0.5 * (min_yaw + max_yaw);
         double center_pitch = 0.5 * (min_pitch + max_pitch);
 
-        // Scale spherical equirectangular canvas using requested resolution multiplier & device native system RAM budget
+        // Scale spherical equirectangular canvas using true tile angular pixel density & device RAM budget
         final long tile_reserve_bytes = (long) bitmap_width * (long) bitmap_height * 6L;
         final long max_canvas_pixels = querySystemMaxCanvasPixels(tile_reserve_bytes);
         double clamped_scale = Math.max(1.0, Math.min(3.0, resolution_scale));
-        double f_pano = f_cam * clamped_scale;
+        double f_sensor = computeSuperPanoramaSensorDensity(bitmap_width, bitmap_height, f_cam, fov_x_rad, fov_y_rad);
+        double f_pano = f_sensor * clamped_scale;
         double est_pixels = (span_yaw * f_pano) * (span_pitch * f_pano);
         if( est_pixels > max_canvas_pixels ) {
             f_pano *= Math.sqrt(max_canvas_pixels / est_pixels);
@@ -3274,6 +3983,14 @@ public class PanoramaProcessor {
         final NativeOffHeapBuffer [] slab_mem = new NativeOffHeapBuffer[num_slabs];
         final IntBuffer [] accum_slabs = new IntBuffer[num_slabs];
         NativeOffHeapBuffer tile_mem = null;
+        int [] tile_arr = null;
+        int [] tile_row_buf = null;
+
+        // Use all available CPU cores via a reusable thread pool (pool threads + caller thread = worker_pool_size)
+        // paired with dynamic work-stealing chunks so fast big/prime cores never stall waiting on slower little cores.
+        final int avail_cores = Runtime.getRuntime().availableProcessors();
+        final int worker_pool_size = Math.max(1, Math.min(16, avail_cores));
+        ExecutorService worker_pool = (worker_pool_size > 1) ? Executors.newFixedThreadPool(worker_pool_size - 1) : null;
 
         try {
         for(int s = 0; s < num_slabs; s++) {
@@ -3299,34 +4016,51 @@ public class PanoramaProcessor {
             cos_pitch_tab[py] = (float) Math.cos(pitch);
         }
 
-        // Reusable single-tile true off-heap SharedMemory pixel buffer (0 MB Java heap even on 50MP 8160x6120 tiles!)
-        tile_mem = NativeOffHeapBuffer.allocate("oc_pano_tile", bitmap_width * bitmap_height * 4, cache_dir);
-        IntBuffer tile_pixels = tile_mem.asIntBuffer();
-        int [] tile_row_buf = new int[bitmap_width];
+        // Prefer a single reusable Java int[] for <= 16MP tiles (<= 64MB on largeHeap) so per-pixel resampling
+        // hits L1/L2 cache with direct array loads instead of billions of off-heap DirectIntBuffer.get() calls.
+        // Fall back seamlessly to off-heap SharedMemory for > 16MP tiles or tight Java heaps.
+        IntBuffer tile_pixels = null;
+        long tile_px_count = (long) bitmap_width * (long) bitmap_height;
+        if( tile_px_count <= 25_000_000L ) {
+            try {
+                tile_arr = new int[(int) tile_px_count];
+            }
+            catch(OutOfMemoryError ignored) {
+                tile_arr = null;
+            }
+        }
+        if( tile_arr == null ) {
+            tile_mem = NativeOffHeapBuffer.allocate("oc_pano_tile", bitmap_width * bitmap_height * 4, cache_dir);
+            tile_pixels = tile_mem.asIntBuffer();
+            tile_row_buf = new int[bitmap_width];
+        }
         final float f_cam_f = (float) f_cam;
 
-        // Track cumulative alignment state across the serpentine grid
-        float prev_tx = 0.0f;
-        float prev_ty = 0.0f;
-        // Scale-adaptive downsample factor (~420 px/radian -> keeps coarse search fast up to 400MP!)
+        // Scale-adaptive downsample factor (~420 px/radian -> keeps coarse search fast)
         final int DS = Math.max(1, Math.min(48, (int) Math.round(f_pano / 420.0)));
         final int max_search_px = Math.max(12, (int) Math.round(Math.toRadians(7.0) * f_pano));
-        final int seam_half_width = Math.max(6, (int) Math.round(0.012 * f_pano));
+        final int seam_half_width = Math.max(12, (int) Math.round(0.025 * f_pano));
         final float edge_feather_px = Math.max(8.0f, 0.03f * Math.min(bitmap_width, bitmap_height));
         final float max_tile_radius = Math.max(16.0f, (float) (0.58 * Math.hypot(fov_x_rad, fov_y_rad) * f_pano));
         final float dist_to_q = 254.0f / max_tile_radius;
         final float q_to_dist = max_tile_radius / 254.0f;
 
-        // Also remember per-row alignment of previous row so serpentine turn-arounds start near the exact row above!
-        float [] col_last_tx = new float[grid_cols];
-        float [] col_last_ty = new float[grid_cols];
-        boolean [] col_has_prev = new boolean[grid_cols];
+        // 2D neighbor drift & confidence grid for center-outward stitching
+        float [][] placed_tx = new float[grid_rows][grid_cols];
+        float [][] placed_ty = new float[grid_rows][grid_cols];
+        float [][] placed_conf = new float[grid_rows][grid_cols];
+        boolean [][] placed_grid = new boolean[grid_rows][grid_cols];
 
-        for(int i = 0; i < n_tiles; i++) {
+        for(int step = 0; step < tile_order.length; step++) {
+            final int i = tile_order[step];
+            final long tile_start_ms = System.currentTimeMillis();
+            if( progress_listener != null ) {
+                progress_listener.onProgress("Tile " + (step + 1) + "/" + tile_order.length);
+            }
             int grid_r = i / grid_cols;
             int grid_c = (grid_r % 2 == 0) ? (i % grid_cols) : ((grid_cols - 1) - (i % grid_cols));
 
-            Bitmap bmp = (i == 0) ? first_bmp : source.loadTile(i);
+            Bitmap bmp = (step == 0) ? first_bmp : source.loadTile(i);
             first_bmp = null;
             if( bmp == null )
                 continue;
@@ -3336,20 +4070,27 @@ public class PanoramaProcessor {
                 throw new PanoramaProcessorException(PanoramaProcessorException.UNEQUAL_SIZES);
             }
 
-            for(int ry = 0; ry < bitmap_height; ry++) {
-                bmp.getPixels(tile_row_buf, 0, bitmap_width, 0, ry, bitmap_width, 1);
-                tile_pixels.position(ry * bitmap_width);
-                tile_pixels.put(tile_row_buf, 0, bitmap_width);
+            if( tile_arr != null ) {
+                bmp.getPixels(tile_arr, 0, bitmap_width, 0, 0, bitmap_width, bitmap_height);
             }
-            tile_pixels.position(0);
+            else {
+                for(int ry = 0; ry < bitmap_height; ry++) {
+                    bmp.getPixels(tile_row_buf, 0, bitmap_width, 0, ry, bitmap_width, 1);
+                    tile_pixels.position(ry * bitmap_width);
+                    tile_pixels.put(tile_row_buf, 0, bitmap_width);
+                }
+                tile_pixels.position(0);
+            }
             bmp.recycle();
             source.releaseTile(i);
+            final long tile_loaded_ms = System.currentTimeMillis();
 
             float [] R = tile_matrices[i];
-            // Tile optical axis (-R[2], -R[5], -R[8]) projected onto spherical canvas
+            // Tile optical axis (-R[2], -R[5], -R[8]) projected onto spherical canvas;
+            // unwrap against tile_ideal_yaw[i] so even wide 270-360 deg 1D panoramas never wrap across +-PI
             double ref_yaw = Math.atan2(-R[2], R[8]);
-            while( ref_yaw - center_yaw > Math.PI ) ref_yaw -= 2.0 * Math.PI;
-            while( ref_yaw - center_yaw < -Math.PI ) ref_yaw += 2.0 * Math.PI;
+            while( ref_yaw - tile_ideal_yaw[i] > Math.PI ) ref_yaw -= 2.0 * Math.PI;
+            while( ref_yaw - tile_ideal_yaw[i] < -Math.PI ) ref_yaw += 2.0 * Math.PI;
             double ref_norm = Math.sqrt(R[2] * R[2] + R[5] * R[5] + R[8] * R[8]);
             double ref_pitch = Math.asin(Math.max(-1.0, Math.min(1.0, -R[5] / Math.max(1.0e-6, ref_norm))));
             final float uc_0 = u0 + (float) (ref_yaw * f_pano);
@@ -3390,21 +4131,29 @@ public class PanoramaProcessor {
             // aligned_y = vc_0 + sim_b*(x - uc_0) + sim_a*(y - vc_0) + sim_ty
             float sim_a = 1.0f;
             float sim_b = 0.0f;
-            float prior_tx = prev_tx;
-            float prior_ty = prev_ty;
-            if( col_has_prev[grid_c] ) {
-                if( (grid_r % 2 == 0 && grid_c == 0) || (grid_r % 2 == 1 && grid_c == grid_cols - 1) ) {
-                    // First tile of a new serpentine row: inherit drift directly from the tile immediately above!
-                    prior_tx = col_last_tx[grid_c];
-                    prior_ty = col_last_ty[grid_c];
+            // Confidence-weighted drift prior from already-placed 4-connected neighbors
+            float prior_tx = 0.0f;
+            float prior_ty = 0.0f;
+            float prior_w_sum = 0.0f;
+            final int [] n_dr = { -1, 1, 0, 0 };
+            final int [] n_dc = { 0, 0, -1, 1 };
+            for(int nk = 0; nk < 4; nk++) {
+                int nr = grid_r + n_dr[nk];
+                int nc = grid_c + n_dc[nk];
+                if( nr >= 0 && nr < grid_rows && nc >= 0 && nc < grid_cols && placed_grid[nr][nc] ) {
+                    float w = placed_conf[nr][nc];
+                    prior_tx += w * placed_tx[nr][nc];
+                    prior_ty += w * placed_ty[nr][nc];
+                    prior_w_sum += w;
                 }
-                else {
-                    prior_tx = 0.5f * (prev_tx + col_last_tx[grid_c]);
-                    prior_ty = 0.5f * (prev_ty + col_last_ty[grid_c]);
-                }
+            }
+            if( prior_w_sum > 0.0f ) {
+                prior_tx /= prior_w_sum;
+                prior_ty /= prior_w_sum;
             }
             float sim_tx = prior_tx;
             float sim_ty = prior_ty;
+            float tile_conf = (step == 0) ? 1.0f : 0.25f;
 
             // 9x9 smooth elastic residual parallax grid (in source-canvas pixels)
             final int MESH_N = 9;
@@ -3412,11 +4161,18 @@ public class PanoramaProcessor {
             float [] mesh_dy = new float[MESH_N * MESH_N];
             boolean has_mesh = false;
 
-            float gain_r = 1.0f, gain_g = 1.0f, gain_b = 1.0f;
+            // Photometric equalization LUTs (linear-light RGB exposure + WB + tone-curve) & 5x5 local vignetting/HDR residual field
+            final int [] lut_r = new int[256];
+            final int [] lut_g = new int[256];
+            final int [] lut_b = new int[256];
+            boolean apply_lut = false;
+            final int GAIN_N = 5;
+            final int [] gain_grid_fp = new int[GAIN_N * GAIN_N];
+            boolean has_gain_grid = false;
 
-            // Multi-scale anti-aliased Edge+Luminance alignment + Multi-Patch 4-DOF Similarity RANSAC + Elastic Mesh
-            if( i > 0 && base_px1 > base_px0 + 16 * DS && base_py1 > base_py0 + 16 * DS ) {
-                // 1. Build anti-aliased 1/DS grayscale + Sobel edge maps for Tile i and padded Canvas window
+            // Multi-scale anti-aliased Signed-Gradient+Luminance ZNCC + Harris 2D Corners + 4-DOF RANSAC + Elastic Mesh
+            if( step > 0 && base_px1 > base_px0 + 16 * DS && base_py1 > base_py0 + 16 * DS ) {
+                // 1. Build anti-aliased 1/DS grayscale + signed Sobel gradient maps for Tile i and padded Canvas window
                 int tw = (base_px1 - base_px0 + 1) / DS;
                 int th = (base_py1 - base_py0 + 1) / DS;
 
@@ -3428,160 +4184,332 @@ public class PanoramaProcessor {
                 int ch = (c_win_y1 - c_win_y0 + 1) / DS;
 
                 if( tw >= 16 && th >= 16 && cw >= 16 && ch >= 16 ) {
-                    short [] t_lum = new short[tw * th];
-                    byte [] t_mask = new byte[tw * th];
-                    int sub_step = Math.max(1, DS / 2);
+                    final short [] t_lum = new short[tw * th];
+                    final byte [] t_mask = new byte[tw * th];
+                    final int [] sub_offs = (DS <= 2) ? new int[]{ DS / 2 } : new int[]{ DS / 4, (3 * DS) / 4 };
+                    final int n_sub = sub_offs.length;
+                    final int f_tw = tw, f_th = th, f_base_px0 = base_px0, f_base_py0 = base_py0;
+                    final int f_cw = cw, f_ch = ch, f_c_win_x0 = c_win_x0, f_c_win_y0 = c_win_y0;
+                    final int f_c_win_w = c_win_x1 - c_win_x0 + 1;
+                    final int [] f_align_tile_arr = tile_arr;
+                    final IntBuffer f_align_tile_pixels = tile_pixels;
+                    final float [] f_align_R = R;
+                    final float [] f_align_sy = sin_yaw_tab, f_align_cy = cos_yaw_tab;
+                    final float [] f_align_sp = sin_pitch_tab, f_align_cp = cos_pitch_tab;
 
-                    for(int ty_i = 0; ty_i < th; ty_i++) {
-                        int py_base = base_py0 + ty_i * DS;
-                        for(int tx_i = 0; tx_i < tw; tx_i++) {
-                            int px_base = base_px0 + tx_i * DS;
-                            int sum = 0, cnt = 0;
-                            for(int sy = 0; sy < DS; sy += sub_step) {
-                                for(int sx = 0; sx < DS; sx += sub_step) {
-                                    int l = sampleProjectedTileLum(tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
-                                            f_cam_f, R, sin_yaw_tab, cos_yaw_tab, sin_pitch_tab, cos_pitch_tab,
-                                            panorama_width, panorama_height, px_base + sx, py_base + sy, 6);
-                                    if( l >= 0 ) {
-                                        sum += l;
-                                        cnt++;
+                    final AtomicInteger next_ty = new AtomicInteger(0);
+                    int p1_workers = (th >= 32 && worker_pool != null) ? worker_pool_size : 1;
+                    runParallel(worker_pool, p1_workers, () -> {
+                        while( true ) {
+                            int ty_start = next_ty.getAndAdd(8);
+                            if( ty_start >= f_th ) break;
+                            int ty_end = Math.min(f_th, ty_start + 8);
+                            for(int ty_i = ty_start; ty_i < ty_end; ty_i++) {
+                                int py_base = f_base_py0 + ty_i * DS;
+                                int row_off = ty_i * f_tw;
+                                for(int tx_i = 0; tx_i < f_tw; tx_i++) {
+                                    int px_base = f_base_px0 + tx_i * DS;
+                                    int sum = 0, cnt = 0;
+                                    for(int py_off : sub_offs) {
+                                        int py_s = py_base + py_off;
+                                        for(int px_off : sub_offs) {
+                                            int l = sampleProjectedTileLum(f_align_tile_arr, f_align_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                                    f_cam_f, f_align_R, f_align_sy, f_align_cy, f_align_sp, f_align_cp,
+                                                    panorama_width, panorama_height, px_base + px_off, py_s, 6);
+                                            if( l >= 0 ) {
+                                                sum += l;
+                                                cnt++;
+                                            }
+                                        }
+                                    }
+                                    if( cnt >= 2 || (n_sub == 1 && cnt == 1) ) {
+                                        t_lum[row_off + tx_i] = (short) (sum / cnt);
+                                        t_mask[row_off + tx_i] = 1;
                                     }
                                 }
                             }
-                            if( cnt >= 2 || (DS == 1 && cnt == 1) ) {
-                                t_lum[ty_i * tw + tx_i] = (short) (sum / cnt);
-                                t_mask[ty_i * tw + tx_i] = 1;
-                            }
                         }
-                    }
+                    });
 
-                    short [] c_lum = new short[cw * ch];
-                    byte [] c_mask = new byte[cw * ch];
-                    for(int cy_i = 0; cy_i < ch; cy_i++) {
-                        int py_base = c_win_y0 + cy_i * DS;
-                        for(int cx_i = 0; cx_i < cw; cx_i++) {
-                            int px_base = c_win_x0 + cx_i * DS;
-                            int sum = 0, cnt = 0, needed = 0;
-                            for(int sy = 0; sy < DS; sy += sub_step) {
-                                int py = py_base + sy;
-                                if( py >= panorama_height ) continue;
-                                IntBuffer c_slab = accum_slabs[py / rows_per_slab];
-                                int roff = (py % rows_per_slab) * panorama_width;
-                                for(int sx = 0; sx < DS; sx += sub_step) {
-                                    int px = px_base + sx;
-                                    if( px >= panorama_width ) continue;
-                                    needed++;
-                                    int pk = c_slab.get(roff + px);
-                                    if( (pk & 0xFF000000) != 0 ) {
-                                        int r = (pk >>> 16) & 0xFF;
-                                        int g = (pk >>> 8) & 0xFF;
-                                        int b = pk & 0xFF;
-                                        sum += (r * 77 + g * 150 + b * 29) >> 8;
-                                        cnt++;
+                    final short [] c_lum = new short[cw * ch];
+                    final byte [] c_mask = new byte[cw * ch];
+                    final AtomicInteger next_cy = new AtomicInteger(0);
+                    int c1_workers = (ch >= 32 && worker_pool != null) ? worker_pool_size : 1;
+                    runParallel(worker_pool, c1_workers, () -> {
+                        int [] c_row_buf = new int[f_c_win_w];
+                        int [] c_cell_sum = new int[f_cw];
+                        int [] c_cell_cnt = new int[f_cw];
+                        int [] c_cell_need = new int[f_cw];
+                        int cur_slab = -1;
+                        IntBuffer c_slab = null;
+                        while( true ) {
+                            int cy_start = next_cy.getAndAdd(8);
+                            if( cy_start >= f_ch ) break;
+                            int cy_end = Math.min(f_ch, cy_start + 8);
+                            for(int cy_i = cy_start; cy_i < cy_end; cy_i++) {
+                                Arrays.fill(c_cell_sum, 0);
+                                Arrays.fill(c_cell_cnt, 0);
+                                Arrays.fill(c_cell_need, 0);
+                                int py_base = f_c_win_y0 + cy_i * DS;
+                                for(int py_off : sub_offs) {
+                                    int py = py_base + py_off;
+                                    if( py >= panorama_height ) continue;
+                                    int s_idx = py / rows_per_slab;
+                                    if( s_idx != cur_slab ) {
+                                        c_slab = accum_slabs[s_idx].duplicate();
+                                        cur_slab = s_idx;
+                                    }
+                                    c_slab.position((py % rows_per_slab) * panorama_width + f_c_win_x0);
+                                    c_slab.get(c_row_buf, 0, f_c_win_w);
+                                    for(int cx_i = 0; cx_i < f_cw; cx_i++) {
+                                        int x_off = cx_i * DS;
+                                        for(int px_off : sub_offs) {
+                                            int rx = x_off + px_off;
+                                            if( rx >= f_c_win_w ) continue;
+                                            c_cell_need[cx_i]++;
+                                            int pk = c_row_buf[rx];
+                                            if( (pk & 0xFF000000) != 0 ) {
+                                                int r = (pk >>> 16) & 0xFF;
+                                                int g = (pk >>> 8) & 0xFF;
+                                                int b = pk & 0xFF;
+                                                c_cell_sum[cx_i] += (r * 77 + g * 150 + b * 29) >> 8;
+                                                c_cell_cnt[cx_i]++;
+                                            }
+                                        }
+                                    }
+                                }
+                                int row_off = cy_i * f_cw;
+                                for(int cx_i = 0; cx_i < f_cw; cx_i++) {
+                                    if( c_cell_need[cx_i] > 0 && c_cell_cnt[cx_i] == c_cell_need[cx_i] ) {
+                                        c_lum[row_off + cx_i] = (short) (c_cell_sum[cx_i] / c_cell_cnt[cx_i]);
+                                        c_mask[row_off + cx_i] = 1;
                                     }
                                 }
                             }
-                            if( needed > 0 && cnt == needed ) {
-                                c_lum[cy_i * cw + cx_i] = (short) (sum / cnt);
-                                c_mask[cy_i * cw + cx_i] = 1;
-                            }
                         }
-                    }
+                    });
 
-                    // Compute Sobel gradient magnitude maps (only on interior valid cells so frame borders don't create false edges!)
-                    short [] t_grad = new short[tw * th];
-                    byte [] t_imask = new byte[tw * th];
+                    // Compute signed Sobel gradients (gx, gy) on interior valid cells so frame borders never create false edges
+                    final short [] t_gx = new short[tw * th];
+                    final short [] t_gy = new short[tw * th];
+                    final byte [] t_imask = new byte[tw * th];
                     for(int y = 1; y < th - 1; y++) {
                         int ro = y * tw;
                         for(int x = 1; x < tw - 1; x++) {
                             int idx = ro + x;
                             if( t_mask[idx] != 0 && t_mask[idx - 1] != 0 && t_mask[idx + 1] != 0 &&
                                 t_mask[idx - tw] != 0 && t_mask[idx + tw] != 0 ) {
-                                int gx = Math.abs(t_lum[idx + 1] - t_lum[idx - 1]);
-                                int gy = Math.abs(t_lum[idx + tw] - t_lum[idx - tw]);
-                                t_grad[idx] = (short) Math.min(510, gx + gy);
+                                t_gx[idx] = (short) (t_lum[idx + 1] - t_lum[idx - 1]);
+                                t_gy[idx] = (short) (t_lum[idx + tw] - t_lum[idx - tw]);
                                 t_imask[idx] = 1;
                             }
                         }
                     }
 
-                    short [] c_grad = new short[cw * ch];
-                    byte [] c_imask = new byte[cw * ch];
+                    final short [] c_gx = new short[cw * ch];
+                    final short [] c_gy = new short[cw * ch];
+                    final byte [] c_imask = new byte[cw * ch];
                     for(int y = 1; y < ch - 1; y++) {
                         int ro = y * cw;
                         for(int x = 1; x < cw - 1; x++) {
                             int idx = ro + x;
                             if( c_mask[idx] != 0 && c_mask[idx - 1] != 0 && c_mask[idx + 1] != 0 &&
                                 c_mask[idx - cw] != 0 && c_mask[idx + cw] != 0 ) {
-                                int gx = Math.abs(c_lum[idx + 1] - c_lum[idx - 1]);
-                                int gy = Math.abs(c_lum[idx + cw] - c_lum[idx - cw]);
-                                c_grad[idx] = (short) Math.min(510, gx + gy);
+                                c_gx[idx] = (short) (c_lum[idx + 1] - c_lum[idx - 1]);
+                                c_gy[idx] = (short) (c_lum[idx + cw] - c_lum[idx - cw]);
                                 c_imask[idx] = 1;
                             }
                         }
                     }
 
-                    // 2. Wide-range coarse translation search (+/- max_search_px) on edge+luminance map
-                    int prior_off_x = Math.round((base_px0 + prior_tx - c_win_x0) / (float) DS);
-                    int prior_off_y = Math.round((base_py0 + prior_ty - c_win_y0) / (float) DS);
-                    int search_rad_ds = Math.max(4, max_search_px / DS);
-                    int coarse_step = Math.max(1, search_rad_ds / 10);
+                    // 2. Multi-Core 2-Level Anti-Aliased Pyramid Coarse Translation Search (Signed-Gradient + Luminance ZNCC)
+                    final int prior_off_x = Math.round((base_px0 + prior_tx - c_win_x0) / (float) DS);
+                    final int prior_off_y = Math.round((base_py0 + prior_ty - c_win_y0) / (float) DS);
+                    final int search_rad_ds = Math.max(4, max_search_px / DS);
 
+                    // Measure expected overlap at prior offset so the search never flees into tiny/empty edge corners
+                    int prior_overlap_1x = 0;
+                    {
+                        int ys = Math.max(1, -prior_off_y + 1);
+                        int ye = Math.min(th - 1, ch - 1 - prior_off_y);
+                        int xs = Math.max(1, -prior_off_x + 1);
+                        int xe = Math.min(tw - 1, cw - 1 - prior_off_x);
+                        for(int ty_i = ys; ty_i < ye; ty_i += 2) {
+                            int tro = ty_i * tw;
+                            int cro = (ty_i + prior_off_y) * cw + prior_off_x;
+                            for(int tx_i = xs; tx_i < xe; tx_i += 2) {
+                                if( t_imask[tro + tx_i] != 0 && c_imask[cro + tx_i] != 0 ) {
+                                    prior_overlap_1x++;
+                                }
+                            }
+                        }
+                    }
+                    final int min_overlap_1x = Math.max(30, (int) (0.35f * prior_overlap_1x));
+
+                    // Build 2x box-filtered coarse pyramid level so step=1 never skips sharp edges in complex scenes
+                    final int MAX_PEAKS = 3;
+                    final int [] peak_ox = new int[MAX_PEAKS];
+                    final int [] peak_oy = new int[MAX_PEAKS];
+                    final float [] peak_sc = new float[MAX_PEAKS];
+                    Arrays.fill(peak_sc, Float.NEGATIVE_INFINITY);
+                    int n_peaks = 0;
+
+                    if( tw >= 32 && th >= 32 && cw >= 32 && ch >= 32 ) {
+                        final int tw2 = tw / 2, th2 = th / 2;
+                        final int cw2 = cw / 2, ch2 = ch / 2;
+                        final short [] t_lum2 = new short[tw2 * th2];
+                        final byte [] t_mask2 = new byte[tw2 * th2];
+                        for(int y2 = 0; y2 < th2; y2++) {
+                            int r0_src = (y2 * 2) * tw;
+                            int r1_src = r0_src + tw;
+                            int r_dst = y2 * tw2;
+                            for(int x2 = 0; x2 < tw2; x2++) {
+                                int x_src = x2 * 2;
+                                if( t_mask[r0_src + x_src] != 0 && t_mask[r0_src + x_src + 1] != 0 &&
+                                    t_mask[r1_src + x_src] != 0 && t_mask[r1_src + x_src + 1] != 0 ) {
+                                    t_lum2[r_dst + x2] = (short) ((t_lum[r0_src + x_src] + t_lum[r0_src + x_src + 1] +
+                                            t_lum[r1_src + x_src] + t_lum[r1_src + x_src + 1] + 2) >> 2);
+                                    t_mask2[r_dst + x2] = 1;
+                                }
+                            }
+                        }
+                        final short [] t_gx2 = new short[tw2 * th2];
+                        final short [] t_gy2 = new short[tw2 * th2];
+                        final byte [] t_imask2 = new byte[tw2 * th2];
+                        for(int y2 = 1; y2 < th2 - 1; y2++) {
+                            int ro = y2 * tw2;
+                            for(int x2 = 1; x2 < tw2 - 1; x2++) {
+                                int idx = ro + x2;
+                                if( t_mask2[idx] != 0 && t_mask2[idx - 1] != 0 && t_mask2[idx + 1] != 0 &&
+                                    t_mask2[idx - tw2] != 0 && t_mask2[idx + tw2] != 0 ) {
+                                    t_gx2[idx] = (short) (t_lum2[idx + 1] - t_lum2[idx - 1]);
+                                    t_gy2[idx] = (short) (t_lum2[idx + tw2] - t_lum2[idx - tw2]);
+                                    t_imask2[idx] = 1;
+                                }
+                            }
+                        }
+
+                        final short [] c_lum2 = new short[cw2 * ch2];
+                        final byte [] c_mask2 = new byte[cw2 * ch2];
+                        for(int y2 = 0; y2 < ch2; y2++) {
+                            int r0_src = (y2 * 2) * cw;
+                            int r1_src = r0_src + cw;
+                            int r_dst = y2 * cw2;
+                            for(int x2 = 0; x2 < cw2; x2++) {
+                                int x_src = x2 * 2;
+                                if( c_mask[r0_src + x_src] != 0 && c_mask[r0_src + x_src + 1] != 0 &&
+                                    c_mask[r1_src + x_src] != 0 && c_mask[r1_src + x_src + 1] != 0 ) {
+                                    c_lum2[r_dst + x2] = (short) ((c_lum[r0_src + x_src] + c_lum[r0_src + x_src + 1] +
+                                            c_lum[r1_src + x_src] + c_lum[r1_src + x_src + 1] + 2) >> 2);
+                                    c_mask2[r_dst + x2] = 1;
+                                }
+                            }
+                        }
+                        final short [] c_gx2 = new short[cw2 * ch2];
+                        final short [] c_gy2 = new short[cw2 * ch2];
+                        final byte [] c_imask2 = new byte[cw2 * ch2];
+                        for(int y2 = 1; y2 < ch2 - 1; y2++) {
+                            int ro = y2 * cw2;
+                            for(int x2 = 1; x2 < cw2 - 1; x2++) {
+                                int idx = ro + x2;
+                                if( c_mask2[idx] != 0 && c_mask2[idx - 1] != 0 && c_mask2[idx + 1] != 0 &&
+                                    c_mask2[idx - cw2] != 0 && c_mask2[idx + cw2] != 0 ) {
+                                    c_gx2[idx] = (short) (c_lum2[idx + 1] - c_lum2[idx - 1]);
+                                    c_gy2[idx] = (short) (c_lum2[idx + cw2] - c_lum2[idx - cw2]);
+                                    c_imask2[idx] = 1;
+                                }
+                            }
+                        }
+
+                        final int prior_ox2 = prior_off_x / 2;
+                        final int prior_oy2 = prior_off_y / 2;
+                        final int rad2 = Math.max(3, (search_rad_ds + 1) / 2);
+                        final int stride2 = (tw2 * th2 > 12000) ? 2 : 1;
+                        final int min_ov2 = Math.max(16, (stride2 == 2) ? (min_overlap_1x / 4) : (min_overlap_1x / 2));
+                        final int grid_span = 2 * rad2 + 1;
+                        final float [] score_grid = new float[grid_span * grid_span];
+                        Arrays.fill(score_grid, Float.NEGATIVE_INFINITY);
+                        final AtomicInteger next_gy2 = new AtomicInteger(0);
+                        int p2_workers = (grid_span >= 8 && worker_pool != null) ? worker_pool_size : 1;
+
+                        runParallel(worker_pool, p2_workers, () -> {
+                            while( true ) {
+                                int row_idx = next_gy2.getAndIncrement();
+                                if( row_idx >= grid_span ) break;
+                                int oy2 = prior_oy2 - rad2 + row_idx;
+                                int row_off = row_idx * grid_span;
+                                for(int col_idx = 0; col_idx < grid_span; col_idx++) {
+                                    int ox2 = prior_ox2 - rad2 + col_idx;
+                                    score_grid[row_off + col_idx] = evaluateSignedGradLumZncc(
+                                            t_lum2, t_gx2, t_gy2, t_imask2, tw2, th2,
+                                            c_lum2, c_gx2, c_gy2, c_imask2, cw2, ch2,
+                                            ox2, oy2, stride2, min_ov2,
+                                            prior_ox2, prior_oy2, rad2, 0.04f);
+                                }
+                            }
+                        });
+
+                        // Select up to MAX_PEAKS well-separated coarse peaks so repetitive complex scenes don't trap Pass 1
+                        for(int pk_i = 0; pk_i < MAX_PEAKS; pk_i++) {
+                            float best_s = Float.NEGATIVE_INFINITY;
+                            int best_r_idx = -1, best_c_idx = -1;
+                            for(int r_idx = 0; r_idx < grid_span; r_idx++) {
+                                int row_off = r_idx * grid_span;
+                                int cand_oy = (prior_oy2 - rad2 + r_idx) * 2;
+                                for(int c_idx = 0; c_idx < grid_span; c_idx++) {
+                                    float sc = score_grid[row_off + c_idx];
+                                    if( sc <= best_s ) continue;
+                                    int cand_ox = (prior_ox2 - rad2 + c_idx) * 2;
+                                    boolean too_close = false;
+                                    for(int prev_k = 0; prev_k < n_peaks; prev_k++) {
+                                        if( Math.abs(cand_ox - peak_ox[prev_k]) <= 6 && Math.abs(cand_oy - peak_oy[prev_k]) <= 6 ) {
+                                            too_close = true;
+                                            break;
+                                        }
+                                    }
+                                    if( !too_close ) {
+                                        best_s = sc;
+                                        best_r_idx = r_idx;
+                                        best_c_idx = c_idx;
+                                    }
+                                }
+                            }
+                            if( best_r_idx < 0 || best_s <= 0.05f ) break;
+                            peak_ox[n_peaks] = (prior_ox2 - rad2 + best_c_idx) * 2;
+                            peak_oy[n_peaks] = (prior_oy2 - rad2 + best_r_idx) * 2;
+                            peak_sc[n_peaks] = best_s;
+                            n_peaks++;
+                        }
+                    }
+
+                    if( n_peaks == 0 ) {
+                        peak_ox[0] = prior_off_x;
+                        peak_oy[0] = prior_off_y;
+                        n_peaks = 1;
+                    }
+
+                    // Pass 1: Refine top coarse peak candidates at full 1x DS resolution (step = 1)
                     int best_off_x = prior_off_x;
                     int best_off_y = prior_off_y;
-                    float best_coarse_cost = Float.MAX_VALUE;
+                    float best_coarse_score = evaluateSignedGradLumZncc(
+                            t_lum, t_gx, t_gy, t_imask, tw, th,
+                            c_lum, c_gx, c_gy, c_imask, cw, ch,
+                            prior_off_x, prior_off_y, 2, min_overlap_1x,
+                            prior_off_x, prior_off_y, search_rad_ds, 0.04f);
 
-                    for(int pass = 0; pass < 2; pass++) {
-                        int step = (pass == 0) ? coarse_step : 1;
-                        int rad = (pass == 0) ? search_rad_ds : Math.max(2, coarse_step + 1);
-                        int cx_center = best_off_x;
-                        int cy_center = best_off_y;
-                        int sample_stride = (pass == 0) ? 3 : 2;
-
-                        for(int oy = cy_center - rad; oy <= cy_center + rad; oy += step) {
-                            for(int ox = cx_center - rad; ox <= cx_center + rad; ox += step) {
-                                int y_start = Math.max(1, -oy + 1);
-                                int y_end = Math.min(th - 1, ch - 1 - oy);
-                                int x_start = Math.max(1, -ox + 1);
-                                int x_end = Math.min(tw - 1, cw - 1 - ox);
-                                if( y_end - y_start < 6 || x_end - x_start < 6 )
-                                    continue;
-
-                                long sum_tl = 0, sum_cl = 0;
-                                long sum_gdiff = 0;
-                                int cnt = 0;
-                                for(int ty_i = y_start; ty_i < y_end; ty_i += sample_stride) {
-                                    int tro = ty_i * tw;
-                                    int cro = (ty_i + oy) * cw + ox;
-                                    for(int tx_i = x_start; tx_i < x_end; tx_i += sample_stride) {
-                                        if( t_imask[tro + tx_i] != 0 && c_imask[cro + tx_i] != 0 ) {
-                                            sum_tl += t_lum[tro + tx_i];
-                                            sum_cl += c_lum[cro + tx_i];
-                                            sum_gdiff += Math.abs(t_grad[tro + tx_i] - c_grad[cro + tx_i]);
-                                            cnt++;
-                                        }
-                                    }
-                                }
-                                if( cnt < 30 )
-                                    continue;
-
-                                int mean_diff = (int) ((sum_cl - sum_tl) / cnt);
-                                long sum_ldiff = 0;
-                                for(int ty_i = y_start; ty_i < y_end; ty_i += sample_stride) {
-                                    int tro = ty_i * tw;
-                                    int cro = (ty_i + oy) * cw + ox;
-                                    for(int tx_i = x_start; tx_i < x_end; tx_i += sample_stride) {
-                                        if( t_imask[tro + tx_i] != 0 && c_imask[cro + tx_i] != 0 ) {
-                                            sum_ldiff += Math.abs((t_lum[tro + tx_i] + mean_diff) - c_lum[cro + tx_i]);
-                                        }
-                                    }
-                                }
-
-                                // Weight Sobel edge alignment 2.5x stronger than raw luminance so lines & objects lock tightly!
-                                float reg = 0.04f * (Math.abs(ox - prior_off_x) + Math.abs(oy - prior_off_y));
-                                float cost = ((sum_ldiff + 2.5f * sum_gdiff) / (float) cnt) + reg;
-                                if( cost < best_coarse_cost ) {
-                                    best_coarse_cost = cost;
+                    int refine_rad = (tw >= 32 && th >= 32) ? 3 : search_rad_ds;
+                    for(int pk_i = 0; pk_i < n_peaks; pk_i++) {
+                        int cx_c = peak_ox[pk_i];
+                        int cy_c = peak_oy[pk_i];
+                        for(int oy = cy_c - refine_rad; oy <= cy_c + refine_rad; oy++) {
+                            for(int ox = cx_c - refine_rad; ox <= cx_c + refine_rad; ox++) {
+                                float sc = evaluateSignedGradLumZncc(
+                                        t_lum, t_gx, t_gy, t_imask, tw, th,
+                                        c_lum, c_gx, c_gy, c_imask, cw, ch,
+                                        ox, oy, 2, min_overlap_1x,
+                                        prior_off_x, prior_off_y, search_rad_ds, 0.04f);
+                                if( sc > best_coarse_score ) {
+                                    best_coarse_score = sc;
                                     best_off_x = ox;
                                     best_off_y = oy;
                                 }
@@ -3589,44 +4517,63 @@ public class PanoramaProcessor {
                         }
                     }
 
-                    if( best_coarse_cost < Float.MAX_VALUE ) {
+                    if( best_coarse_score >= 0.20f ) {
                         sim_tx = (c_win_x0 + best_off_x * DS) - base_px0;
                         sim_ty = (c_win_y0 + best_off_y * DS) - base_py0;
 
-                        // 3. Multi-Patch High-Gradient Feature Extraction across an 8x8 zone grid in the overlap
+                        // 3. Multi-Core Harris 2D Corner Selection + ZNCC Patch Matching with Peak-Uniqueness Gating (8x8 zones)
                         final int ZONES = 8;
-                        final int PATCH_R = 5; // 11x11 patch at 1/DS scale (~50x50 full-res pixels)
+                        final int TOTAL_ZONES = ZONES * ZONES;
+                        final int PATCH_R = 5; // 11x11 patch at 1/DS scale
                         final int LOCAL_RAD = Math.max(5, (int) Math.round(Math.toRadians(2.0) * f_pano / DS));
+                        final int f_best_off_x = best_off_x, f_best_off_y = best_off_y;
 
-                        float [] anc_tx = new float[ZONES * ZONES];
-                        float [] anc_ty = new float[ZONES * ZONES];
-                        float [] anc_cx = new float[ZONES * ZONES];
-                        float [] anc_cy = new float[ZONES * ZONES];
-                        int n_anc = 0;
+                        final float [] zone_tx = new float[TOTAL_ZONES];
+                        final float [] zone_ty = new float[TOTAL_ZONES];
+                        final float [] zone_cx = new float[TOTAL_ZONES];
+                        final float [] zone_cy = new float[TOTAL_ZONES];
+                        final float [] zone_score = new float[TOTAL_ZONES];
+                        final boolean [] zone_valid = new boolean[TOTAL_ZONES];
+                        final AtomicInteger next_zone = new AtomicInteger(0);
 
-                        for(int zy = 0; zy < ZONES; zy++) {
-                            int ty0 = Math.max(PATCH_R + 1, (th * zy) / ZONES);
-                            int ty1 = Math.min(th - PATCH_R - 2, (th * (zy + 1)) / ZONES);
-                            for(int zx = 0; zx < ZONES; zx++) {
-                                int tx0 = Math.max(PATCH_R + 1, (tw * zx) / ZONES);
-                                int tx1 = Math.min(tw - PATCH_R - 2, (tw * (zx + 1)) / ZONES);
+                        runParallel(worker_pool, worker_pool_size, () -> {
+                            while( true ) {
+                                int z_idx = next_zone.getAndIncrement();
+                                if( z_idx >= TOTAL_ZONES ) break;
+                                int zy = z_idx / ZONES;
+                                int zx = z_idx % ZONES;
+
+                                int ty0 = Math.max(PATCH_R + 1, (f_th * zy) / ZONES);
+                                int ty1 = Math.min(f_th - PATCH_R - 2, (f_th * (zy + 1)) / ZONES);
+                                int tx0 = Math.max(PATCH_R + 1, (f_tw * zx) / ZONES);
+                                int tx1 = Math.min(f_tw - PATCH_R - 2, (f_tw * (zx + 1)) / ZONES);
                                 if( tx1 <= tx0 || ty1 <= ty0 ) continue;
 
-                                // Pick strongest edge keypoint inside zone (zx, zy) that overlaps canvas
-                                int best_kx = -1, best_ky = -1, best_g = 14; // minimum gradient threshold skips blank sky
+                                // Pick strongest true 2D Harris corner inside zone (zx, zy) — skips 1D straight edges & blank sky!
+                                int best_kx = -1, best_ky = -1;
+                                long best_harris = 20000L;
                                 for(int ky = ty0; ky <= ty1; ky += 2) {
-                                    int cy_est = ky + best_off_y;
-                                    if( cy_est < PATCH_R + 1 || cy_est >= ch - PATCH_R - 1 ) continue;
+                                    int cy_est = ky + f_best_off_y;
+                                    if( cy_est < PATCH_R + 1 || cy_est >= f_ch - PATCH_R - 1 ) continue;
                                     for(int kx = tx0; kx <= tx1; kx += 2) {
-                                        int cx_est = kx + best_off_x;
-                                        if( cx_est < PATCH_R + 1 || cx_est >= cw - PATCH_R - 1 ) continue;
-                                        if( t_imask[ky * tw + kx] != 0 && c_imask[cy_est * cw + cx_est] != 0 ) {
-                                            // Local 3x3 gradient energy
-                                            int ge = t_grad[ky * tw + kx] * 2 +
-                                                     t_grad[ky * tw + kx - 1] + t_grad[ky * tw + kx + 1] +
-                                                     t_grad[(ky - 1) * tw + kx] + t_grad[(ky + 1) * tw + kx];
-                                            if( ge > best_g ) {
-                                                best_g = ge;
+                                        int cx_est = kx + f_best_off_x;
+                                        if( cx_est < PATCH_R + 1 || cx_est >= f_cw - PATCH_R - 1 ) continue;
+                                        if( t_imask[ky * f_tw + kx] != 0 && c_imask[cy_est * f_cw + cx_est] != 0 ) {
+                                            long sxx = 0, syy = 0, sxy = 0;
+                                            for(int hy = -1; hy <= 1; hy++) {
+                                                int hro = (ky + hy) * f_tw + kx;
+                                                for(int hx = -1; hx <= 1; hx++) {
+                                                    int gx = t_gx[hro + hx];
+                                                    int gy = t_gy[hro + hx];
+                                                    sxx += (long) gx * gx;
+                                                    syy += (long) gy * gy;
+                                                    sxy += (long) gx * gy;
+                                                }
+                                            }
+                                            long trace = sxx + syy;
+                                            long harris = (sxx * syy - sxy * sxy) - ((trace * trace) / 20L);
+                                            if( harris > best_harris ) {
+                                                best_harris = harris;
                                                 best_kx = kx;
                                                 best_ky = ky;
                                             }
@@ -3636,77 +4583,128 @@ public class PanoramaProcessor {
                                 if( best_kx < 0 ) continue;
 
                                 // Verify full 11x11 template patch is valid in tile
-                                int t_mean = 0;
                                 boolean patch_ok = true;
                                 for(int py_p = -PATCH_R; py_p <= PATCH_R && patch_ok; py_p++) {
-                                    int ro = (best_ky + py_p) * tw + best_kx;
+                                    int ro = (best_ky + py_p) * f_tw + best_kx;
                                     for(int px_p = -PATCH_R; px_p <= PATCH_R; px_p++) {
                                         if( t_imask[ro + px_p] == 0 ) {
                                             patch_ok = false;
                                             break;
                                         }
-                                        t_mean += t_lum[ro + px_p];
                                     }
                                 }
                                 if( !patch_ok ) continue;
-                                int patch_area = (2 * PATCH_R + 1) * (2 * PATCH_R + 1);
-                                t_mean /= patch_area;
 
-                                // Search +/- LOCAL_RAD around (best_kx + best_off_x, best_ky + best_off_y)
-                                int pred_cx = best_kx + best_off_x;
-                                int pred_cy = best_ky + best_off_y;
-                                int match_cx = pred_cx, match_cy = pred_cy;
-                                float best_p_cost = Float.MAX_VALUE;
+                                int pred_cx = best_kx + f_best_off_x;
+                                int pred_cy = best_ky + f_best_off_y;
 
-                                for(int dy = -LOCAL_RAD; dy <= LOCAL_RAD; dy++) {
+                                // Pass 1: step=2, subsampled 6x6 Signed-Gradient + Luminance ZNCC; track top 2 separated peaks
+                                int p1_cx = pred_cx, p1_cy = pred_cy;
+                                float p1_sc = -2.0f;
+                                int p2_cx = pred_cx, p2_cy = pred_cy;
+                                float p2_sc = -2.0f;
+
+                                for(int dy = -LOCAL_RAD; dy <= LOCAL_RAD; dy += 2) {
                                     int cy_cand = pred_cy + dy;
-                                    if( cy_cand < PATCH_R + 1 || cy_cand >= ch - PATCH_R - 1 ) continue;
-                                    for(int dx = -LOCAL_RAD; dx <= LOCAL_RAD; dx++) {
+                                    if( cy_cand < PATCH_R + 1 || cy_cand >= f_ch - PATCH_R - 1 ) continue;
+                                    for(int dx = -LOCAL_RAD; dx <= LOCAL_RAD; dx += 2) {
                                         int cx_cand = pred_cx + dx;
-                                        if( cx_cand < PATCH_R + 1 || cx_cand >= cw - PATCH_R - 1 ) continue;
-                                        if( c_imask[cy_cand * cw + cx_cand] == 0 ||
-                                            c_imask[(cy_cand - PATCH_R) * cw + cx_cand - PATCH_R] == 0 ||
-                                            c_imask[(cy_cand - PATCH_R) * cw + cx_cand + PATCH_R] == 0 ||
-                                            c_imask[(cy_cand + PATCH_R) * cw + cx_cand - PATCH_R] == 0 ||
-                                            c_imask[(cy_cand + PATCH_R) * cw + cx_cand + PATCH_R] == 0 ) {
+                                        if( cx_cand < PATCH_R + 1 || cx_cand >= f_cw - PATCH_R - 1 ) continue;
+                                        if( c_imask[cy_cand * f_cw + cx_cand] == 0 ||
+                                            c_imask[(cy_cand - PATCH_R) * f_cw + cx_cand - PATCH_R] == 0 ||
+                                            c_imask[(cy_cand - PATCH_R) * f_cw + cx_cand + PATCH_R] == 0 ||
+                                            c_imask[(cy_cand + PATCH_R) * f_cw + cx_cand - PATCH_R] == 0 ||
+                                            c_imask[(cy_cand + PATCH_R) * f_cw + cx_cand + PATCH_R] == 0 ) {
                                             continue;
                                         }
-
-                                        int c_mean = 0;
-                                        for(int py_p = -PATCH_R; py_p <= PATCH_R; py_p++) {
-                                            int cro = (cy_cand + py_p) * cw + cx_cand;
-                                            for(int px_p = -PATCH_R; px_p <= PATCH_R; px_p++) {
-                                                c_mean += c_lum[cro + px_p];
+                                        float zncc = evaluatePatchZncc(
+                                                t_lum, t_gx, t_gy, f_tw, best_kx, best_ky,
+                                                c_lum, c_gx, c_gy, f_cw, cx_cand, cy_cand,
+                                                PATCH_R, 2);
+                                        float sc = zncc - 0.0004f * (dx * dx + dy * dy);
+                                        if( sc > p1_sc ) {
+                                            if( Math.abs(cx_cand - p1_cx) > 3 || Math.abs(cy_cand - p1_cy) > 3 ) {
+                                                p2_sc = p1_sc;
+                                                p2_cx = p1_cx;
+                                                p2_cy = p1_cy;
                                             }
+                                            p1_sc = sc;
+                                            p1_cx = cx_cand;
+                                            p1_cy = cy_cand;
                                         }
-                                        c_mean /= patch_area;
-                                        int m_off = c_mean - t_mean;
-
-                                        int err = 0;
-                                        for(int py_p = -PATCH_R; py_p <= PATCH_R; py_p++) {
-                                            int tro = (best_ky + py_p) * tw + best_kx;
-                                            int cro = (cy_cand + py_p) * cw + cx_cand;
-                                            for(int px_p = -PATCH_R; px_p <= PATCH_R; px_p++) {
-                                                err += Math.abs((t_lum[tro + px_p] + m_off) - c_lum[cro + px_p])
-                                                     + 2 * Math.abs(t_grad[tro + px_p] - c_grad[cro + px_p]);
-                                            }
-                                        }
-                                        // Gentle quadratic prior prevents sliding along 1D straight lines (aperture effect)
-                                        float p_cost = (err / (float) patch_area) + 0.08f * (dx * dx + dy * dy);
-                                        if( p_cost < best_p_cost ) {
-                                            best_p_cost = p_cost;
-                                            match_cx = cx_cand;
-                                            match_cy = cy_cand;
+                                        else if( sc > p2_sc && (Math.abs(cx_cand - p1_cx) > 3 || Math.abs(cy_cand - p1_cy) > 3) ) {
+                                            p2_sc = sc;
+                                            p2_cx = cx_cand;
+                                            p2_cy = cy_cand;
                                         }
                                     }
                                 }
 
-                                if( best_p_cost < 55.0f ) {
-                                    // Full-resolution (1px) local refinement in +/- DS window
-                                    int full_tx = base_px0 + best_kx * DS + DS / 2;
-                                    int full_ty = base_py0 + best_ky * DS + DS / 2;
-                                    int est_full_cx = c_win_x0 + match_cx * DS + DS / 2;
-                                    int est_full_cy = c_win_y0 + match_cy * DS + DS / 2;
+                                if( p1_sc < 0.35f ) continue;
+
+                                // Pass 2: Full 11x11 1-px ZNCC refinement around peak 1 (and runner-up peak 2 if competitive)
+                                int match_cx = p1_cx, match_cy = p1_cy;
+                                float best_p_zncc = -2.0f;
+                                float runner_up_zncc = p2_sc;
+
+                                int n_cand_peaks = (p2_sc > p1_sc - 0.14f && p2_sc > 0.35f) ? 2 : 1;
+                                for(int pk = 0; pk < n_cand_peaks; pk++) {
+                                    int base_cx = (pk == 0) ? p1_cx : p2_cx;
+                                    int base_cy = (pk == 0) ? p1_cy : p2_cy;
+                                    float local_best = -2.0f;
+                                    int local_bx = base_cx, local_by = base_cy;
+                                    for(int dy = -2; dy <= 2; dy++) {
+                                        int cy_cand = base_cy + dy;
+                                        if( cy_cand < PATCH_R + 1 || cy_cand >= f_ch - PATCH_R - 1 ) continue;
+                                        int rel_dy = cy_cand - pred_cy;
+                                        for(int dx = -2; dx <= 2; dx++) {
+                                            int cx_cand = base_cx + dx;
+                                            if( cx_cand < PATCH_R + 1 || cx_cand >= f_cw - PATCH_R - 1 ) continue;
+                                            if( c_imask[cy_cand * f_cw + cx_cand] == 0 ||
+                                                c_imask[(cy_cand - PATCH_R) * f_cw + cx_cand - PATCH_R] == 0 ||
+                                                c_imask[(cy_cand - PATCH_R) * f_cw + cx_cand + PATCH_R] == 0 ||
+                                                c_imask[(cy_cand + PATCH_R) * f_cw + cx_cand - PATCH_R] == 0 ||
+                                                c_imask[(cy_cand + PATCH_R) * f_cw + cx_cand + PATCH_R] == 0 ) {
+                                                continue;
+                                            }
+                                            int rel_dx = cx_cand - pred_cx;
+                                            float zncc = evaluatePatchZncc(
+                                                    t_lum, t_gx, t_gy, f_tw, best_kx, best_ky,
+                                                    c_lum, c_gx, c_gy, f_cw, cx_cand, cy_cand,
+                                                    PATCH_R, 1);
+                                            float sc = zncc - 0.0004f * (rel_dx * rel_dx + rel_dy * rel_dy);
+                                            if( sc > local_best ) {
+                                                local_best = sc;
+                                                local_bx = cx_cand;
+                                                local_by = cy_cand;
+                                            }
+                                        }
+                                    }
+                                    if( pk == 0 ) {
+                                        best_p_zncc = local_best;
+                                        match_cx = local_bx;
+                                        match_cy = local_by;
+                                    }
+                                    else {
+                                        if( local_best > best_p_zncc ) {
+                                            runner_up_zncc = best_p_zncc;
+                                            best_p_zncc = local_best;
+                                            match_cx = local_bx;
+                                            match_cy = local_by;
+                                        }
+                                        else if( local_best > runner_up_zncc ) {
+                                            runner_up_zncc = local_best;
+                                        }
+                                    }
+                                }
+
+                                // Require strong correlation AND peak uniqueness (rejects repetitive foliage/bricks/windows)
+                                if( best_p_zncc >= 0.55f && (best_p_zncc - runner_up_zncc) >= 0.06f ) {
+                                    // Full-resolution (1px) coarse-to-fine local refinement using cached L1 canvas window
+                                    int full_tx = f_base_px0 + best_kx * DS + DS / 2;
+                                    int full_ty = f_base_py0 + best_ky * DS + DS / 2;
+                                    int est_full_cx = f_c_win_x0 + match_cx * DS + DS / 2;
+                                    int est_full_cy = f_c_win_y0 + match_cy * DS + DS / 2;
                                     int best_fcx = est_full_cx;
                                     int best_fcy = est_full_cy;
 
@@ -3715,13 +4713,13 @@ public class PanoramaProcessor {
                                         final int f_step = Math.max(2, (2 * FR) / 6);
                                         int max_samples = ((2 * FR) / f_step + 2) * ((2 * FR) / f_step + 2);
                                         int [] ft_patch = new int[max_samples];
-                                        int ft_sum = 0;
+                                        long ft_sum = 0, ft_sum2 = 0;
                                         boolean ft_ok = true;
                                         int k_idx = 0;
                                         for(int fy = -FR; fy <= FR && ft_ok; fy += f_step) {
                                             for(int fx = -FR; fx <= FR; fx += f_step) {
-                                                int l = sampleProjectedTileLum(tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
-                                                        f_cam_f, R, sin_yaw_tab, cos_yaw_tab, sin_pitch_tab, cos_pitch_tab,
+                                                int l = sampleProjectedTileLum(f_align_tile_arr, f_align_tile_pixels, bitmap_width, bitmap_height, half_bw, half_bh,
+                                                        f_cam_f, f_align_R, f_align_sy, f_align_cy, f_align_sp, f_align_cp,
                                                         panorama_width, panorama_height, full_tx + fx, full_ty + fy, 2);
                                                 if( l < 0 ) {
                                                     ft_ok = false;
@@ -3729,95 +4727,150 @@ public class PanoramaProcessor {
                                                 }
                                                 ft_patch[k_idx++] = l;
                                                 ft_sum += l;
+                                                ft_sum2 += (long) l * l;
                                             }
                                         }
-                                        if( ft_ok && k_idx > 0 ) {
-                                            int ft_mean = ft_sum / k_idx;
-                                            float best_f_err = Float.MAX_VALUE;
+                                        double ft_var = (k_idx > 0) ? (ft_sum2 - (double) ft_sum * ft_sum / k_idx) : 0.0;
+                                        if( ft_ok && k_idx > 0 && ft_var > 16.0 * k_idx ) {
                                             int f_rad = DS + 1;
-                                            for(int fdy = -f_rad; fdy <= f_rad; fdy++) {
-                                                for(int fdx = -f_rad; fdx <= f_rad; fdx++) {
-                                                    int ccx = est_full_cx + fdx;
-                                                    int ccy = est_full_cy + fdy;
-                                                    if( ccx - FR < 0 || ccx + FR >= panorama_width || ccy - FR < 0 || ccy + FR >= panorama_height )
-                                                        continue;
-                                                    int fc_sum = 0;
-                                                    int m_i = 0;
-                                                    boolean fc_ok = true;
-                                                    for(int fy = -FR; fy <= FR && fc_ok; fy += f_step) {
-                                                        int sy_row = ccy + fy;
-                                                        IntBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
-                                                        int roff = (sy_row % rows_per_slab) * panorama_width + ccx;
-                                                        for(int fx = -FR; fx <= FR; fx += f_step) {
-                                                            int pk = f_slab.get(roff + fx);
-                                                            if( (pk & 0xFF000000) == 0 ) {
-                                                                fc_ok = false;
-                                                                break;
-                                                            }
-                                                            int r = (pk >>> 16) & 0xFF;
-                                                            int g = (pk >>> 8) & 0xFF;
-                                                            int b = pk & 0xFF;
-                                                            fc_sum += (r * 77 + g * 150 + b * 29) >> 8;
-                                                            m_i++;
-                                                        }
+                                            int win_x0 = Math.max(0, est_full_cx - f_rad - FR);
+                                            int win_x1 = Math.min(panorama_width - 1, est_full_cx + f_rad + FR);
+                                            int win_y0 = Math.max(0, est_full_cy - f_rad - FR);
+                                            int win_y1 = Math.min(panorama_height - 1, est_full_cy + f_rad + FR);
+                                            int ww = win_x1 - win_x0 + 1;
+                                            int wh = win_y1 - win_y0 + 1;
+
+                                            // Bulk-fetch local canvas window ONCE into L1-cache arrays
+                                            short [] fc_win = new short[ww * wh];
+                                            int [] win_row_buf = new int[ww];
+                                            for(int wy = 0; wy < wh; wy++) {
+                                                int sy_row = win_y0 + wy;
+                                                IntBuffer f_slab = accum_slabs[sy_row / rows_per_slab].duplicate();
+                                                f_slab.position((sy_row % rows_per_slab) * panorama_width + win_x0);
+                                                f_slab.get(win_row_buf, 0, ww);
+                                                int dst_off = wy * ww;
+                                                for(int wx = 0; wx < ww; wx++) {
+                                                    int pk = win_row_buf[wx];
+                                                    if( (pk & 0xFF000000) == 0 ) {
+                                                        fc_win[dst_off + wx] = -1;
                                                     }
-                                                    if( !fc_ok || m_i != k_idx ) continue;
-                                                    int m_delta = (fc_sum / k_idx) - ft_mean;
-                                                    int sad = 0;
-                                                    m_i = 0;
-                                                    for(int fy = -FR; fy <= FR; fy += f_step) {
-                                                        int sy_row = ccy + fy;
-                                                        IntBuffer f_slab = accum_slabs[sy_row / rows_per_slab];
-                                                        int roff = (sy_row % rows_per_slab) * panorama_width + ccx;
-                                                        for(int fx = -FR; fx <= FR; fx += f_step) {
-                                                            int pk = f_slab.get(roff + fx);
-                                                            int r = (pk >>> 16) & 0xFF;
-                                                            int g = (pk >>> 8) & 0xFF;
-                                                            int b = pk & 0xFF;
-                                                            int cl = (r * 77 + g * 150 + b * 29) >> 8;
-                                                            sad += Math.abs((ft_patch[m_i++] + m_delta) - cl);
-                                                        }
-                                                    }
-                                                    float f_cost = (sad / (float) k_idx) + 0.05f * (fdx * fdx + fdy * fdy);
-                                                    if( f_cost < best_f_err ) {
-                                                        best_f_err = f_cost;
-                                                        best_fcx = ccx;
-                                                        best_fcy = ccy;
+                                                    else {
+                                                        int r = (pk >>> 16) & 0xFF;
+                                                        int g = (pk >>> 8) & 0xFF;
+                                                        int b = pk & 0xFF;
+                                                        fc_win[dst_off + wx] = (short) ((r * 77 + g * 150 + b * 29) >> 8);
                                                     }
                                                 }
                                             }
+
+                                            int stage1_step = Math.max(2, f_rad / 3);
+                                            int cur_cx = est_full_cx;
+                                            int cur_cy = est_full_cy;
+                                            double inv_k = 1.0 / k_idx;
+                                            for(int f_pass = 0; f_pass < 2; f_pass++) {
+                                                int step_f = (f_pass == 0) ? stage1_step : 1;
+                                                int rad_f = (f_pass == 0) ? f_rad : stage1_step;
+                                                int search_cx = cur_cx;
+                                                int search_cy = cur_cy;
+                                                float best_f_sc = -2.0f;
+                                                for(int fdy = -rad_f; fdy <= rad_f; fdy += step_f) {
+                                                    int ccy = search_cy + fdy;
+                                                    if( ccy - FR < win_y0 || ccy + FR > win_y1 ) continue;
+                                                    int rel_y = ccy - est_full_cy;
+                                                    for(int fdx = -rad_f; fdx <= rad_f; fdx += step_f) {
+                                                        int ccx = search_cx + fdx;
+                                                        if( ccx - FR < win_x0 || ccx + FR > win_x1 ) continue;
+                                                        long fc_sum = 0, fc_sum2 = 0, ftc_sum = 0;
+                                                        boolean fc_ok = true;
+                                                        int m_i = 0;
+                                                        for(int fy = -FR; fy <= FR && fc_ok; fy += f_step) {
+                                                            int roff = (ccy + fy - win_y0) * ww + (ccx - win_x0);
+                                                            for(int fx = -FR; fx <= FR; fx += f_step) {
+                                                                short cl = fc_win[roff + fx];
+                                                                if( cl < 0 ) {
+                                                                    fc_ok = false;
+                                                                    break;
+                                                                }
+                                                                int tl = ft_patch[m_i++];
+                                                                fc_sum += cl;
+                                                                fc_sum2 += (long) cl * cl;
+                                                                ftc_sum += (long) tl * cl;
+                                                            }
+                                                        }
+                                                        if( !fc_ok ) continue;
+                                                        double fc_var = fc_sum2 - (double) fc_sum * fc_sum * inv_k;
+                                                        if( fc_var <= 16.0 * k_idx ) continue;
+                                                        double f_zncc = (ftc_sum - (double) ft_sum * fc_sum * inv_k) / Math.sqrt(ft_var * fc_var);
+                                                        int rel_x = ccx - est_full_cx;
+                                                        float f_sc = (float) f_zncc - 0.0002f * (rel_x * rel_x + rel_y * rel_y);
+                                                        if( f_sc > best_f_sc ) {
+                                                            best_f_sc = f_sc;
+                                                            cur_cx = ccx;
+                                                            cur_cy = ccy;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            best_fcx = cur_cx;
+                                            best_fcy = cur_cy;
                                         }
                                     }
 
-                                    anc_tx[n_anc] = full_tx;
-                                    anc_ty[n_anc] = full_ty;
-                                    anc_cx[n_anc] = best_fcx;
-                                    anc_cy[n_anc] = best_fcy;
-                                    n_anc++;
+                                    zone_tx[z_idx] = full_tx;
+                                    zone_ty[z_idx] = full_ty;
+                                    zone_cx[z_idx] = best_fcx;
+                                    zone_cy[z_idx] = best_fcy;
+                                    zone_score[z_idx] = best_p_zncc;
+                                    zone_valid[z_idx] = true;
                                 }
+                            }
+                        });
+
+                        float [] anc_tx = new float[TOTAL_ZONES];
+                        float [] anc_ty = new float[TOTAL_ZONES];
+                        float [] anc_cx = new float[TOTAL_ZONES];
+                        float [] anc_cy = new float[TOTAL_ZONES];
+                        float [] anc_w = new float[TOTAL_ZONES];
+                        int n_anc = 0;
+                        for(int z_idx = 0; z_idx < TOTAL_ZONES; z_idx++) {
+                            if( zone_valid[z_idx] ) {
+                                anc_tx[n_anc] = zone_tx[z_idx];
+                                anc_ty[n_anc] = zone_ty[z_idx];
+                                anc_cx[n_anc] = zone_cx[z_idx];
+                                anc_cy[n_anc] = zone_cy[z_idx];
+                                anc_w[n_anc] = zone_score[z_idx];
+                                n_anc++;
                             }
                         }
 
-                        // 4. RANSAC 4-DOF Similarity Fit (absorbs yaw, pitch, roll tilt & Android camera FOV focal-length error!)
+                        // 4. Confidence-Weighted RANSAC 4-DOF Similarity Fit (tight bounds prevent multi-hop 5x5 spiral drift!)
                         boolean [] inlier_flags = new boolean[n_anc];
                         int best_inliers = 0;
-                        float inlier_thresh = Math.max(4.5f, 0.0045f * (float) f_pano);
+                        float best_inlier_weight = 0.0f;
+                        float inlier_thresh = Math.max(4.0f, 0.0040f * (float) f_pano);
                         float inlier_thresh_sq = inlier_thresh * inlier_thresh;
-                        float min_pair_dist_sq = Math.max(16.0f * 16.0f, (0.06f * (float) f_pano) * (0.06f * (float) f_pano));
+                        float min_pair_dist_sq = Math.max(24.0f * 24.0f, (0.08f * (float) f_pano) * (0.08f * (float) f_pano));
+                        final float MAX_SCALE_DEV = 0.04f; // +/- 4% max per-tile FOV scale adjustment
+                        final double MAX_ROT_RAD = Math.toRadians(5.0); // +/- 5 deg max per-tile roll correction
 
                         if( n_anc >= 3 ) {
-                            // Also evaluate pure-translation hypotheses from single anchors
+                            // Evaluate pure-translation hypotheses from single anchors first (most stable on narrow overlaps)
                             for(int a = 0; a < n_anc; a++) {
                                 float h_tx = anc_cx[a] - anc_tx[a];
                                 float h_ty = anc_cy[a] - anc_ty[a];
                                 int cnt = 0;
+                                float w_sum = 0.0f;
                                 for(int k = 0; k < n_anc; k++) {
                                     float ex = (anc_tx[k] + h_tx) - anc_cx[k];
                                     float ey = (anc_ty[k] + h_ty) - anc_cy[k];
-                                    if( ex * ex + ey * ey <= inlier_thresh_sq ) cnt++;
+                                    if( ex * ex + ey * ey <= inlier_thresh_sq ) {
+                                        cnt++;
+                                        w_sum += anc_w[k];
+                                    }
                                 }
-                                if( cnt > best_inliers ) {
+                                if( cnt > best_inliers || (cnt == best_inliers && w_sum > best_inlier_weight) ) {
                                     best_inliers = cnt;
+                                    best_inlier_weight = w_sum;
                                     sim_a = 1.0f;
                                     sim_b = 0.0f;
                                     sim_tx = h_tx;
@@ -3840,7 +4893,7 @@ public class PanoramaProcessor {
 
                                     float scale = (float) Math.sqrt(h_a * h_a + h_b * h_b);
                                     float rot_rad = (float) Math.atan2(h_b, h_a);
-                                    if( scale < 0.93f || scale > 1.07f || Math.abs(rot_rad) > Math.toRadians(9.0) )
+                                    if( scale < (1.0f - MAX_SCALE_DEV) || scale > (1.0f + MAX_SCALE_DEV) || Math.abs(rot_rad) > MAX_ROT_RAD )
                                         continue;
 
                                     float ax0 = anc_tx[a] - uc_0;
@@ -3849,6 +4902,7 @@ public class PanoramaProcessor {
                                     float h_ty = (anc_cy[a] - vc_0) - (h_b * ax0 + h_a * ay0);
 
                                     int cnt = 0;
+                                    float w_sum = 0.0f;
                                     for(int k = 0; k < n_anc; k++) {
                                         float kx = anc_tx[k] - uc_0;
                                         float ky = anc_ty[k] - vc_0;
@@ -3856,11 +4910,15 @@ public class PanoramaProcessor {
                                         float py_p = vc_0 + h_b * kx + h_a * ky + h_ty;
                                         float ex = px_p - anc_cx[k];
                                         float ey = py_p - anc_cy[k];
-                                        if( ex * ex + ey * ey <= inlier_thresh_sq ) cnt++;
+                                        if( ex * ex + ey * ey <= inlier_thresh_sq ) {
+                                            cnt++;
+                                            w_sum += anc_w[k];
+                                        }
                                     }
                                     // Require similarity model to beat pure translation by >= 2 inliers (avoids overfitting collinear points)
-                                    if( cnt > best_inliers + 1 && cnt >= 4 ) {
+                                    if( cnt > best_inliers + 1 && cnt >= 5 ) {
                                         best_inliers = cnt;
+                                        best_inlier_weight = w_sum;
                                         sim_a = h_a;
                                         sim_b = h_b;
                                         sim_tx = h_tx;
@@ -3869,10 +4927,13 @@ public class PanoramaProcessor {
                                 }
                             }
 
-                            // Least-squares Procrustes refit over all inliers
-                            if( best_inliers >= 2 ) {
+                            // Weighted Least-Squares Procrustes refit over all inliers
+                            if( best_inliers >= 3 ) {
                                 float mean_tx = 0, mean_ty = 0, mean_cx = 0, mean_cy = 0;
+                                float w_tot = 0.0f;
                                 int inl_cnt = 0;
+                                float inl_min_x = Float.MAX_VALUE, inl_max_x = -Float.MAX_VALUE;
+                                float inl_min_y = Float.MAX_VALUE, inl_max_y = -Float.MAX_VALUE;
                                 for(int k = 0; k < n_anc; k++) {
                                     float kx = anc_tx[k] - uc_0;
                                     float ky = anc_ty[k] - vc_0;
@@ -3882,117 +4943,154 @@ public class PanoramaProcessor {
                                     float ey = py_p - anc_cy[k];
                                     if( ex * ex + ey * ey <= inlier_thresh_sq ) {
                                         inlier_flags[k] = true;
-                                        mean_tx += kx;
-                                        mean_ty += ky;
-                                        mean_cx += (anc_cx[k] - uc_0);
-                                        mean_cy += (anc_cy[k] - vc_0);
+                                        float wk = anc_w[k];
+                                        mean_tx += wk * kx;
+                                        mean_ty += wk * ky;
+                                        mean_cx += wk * (anc_cx[k] - uc_0);
+                                        mean_cy += wk * (anc_cy[k] - vc_0);
+                                        w_tot += wk;
+                                        if( kx < inl_min_x ) inl_min_x = kx;
+                                        if( kx > inl_max_x ) inl_max_x = kx;
+                                        if( ky < inl_min_y ) inl_min_y = ky;
+                                        if( ky > inl_max_y ) inl_max_y = ky;
                                         inl_cnt++;
                                     }
                                 }
 
-                                if( inl_cnt >= 4 ) {
-                                    mean_tx /= inl_cnt;
-                                    mean_ty /= inl_cnt;
-                                    mean_cx /= inl_cnt;
-                                    mean_cy /= inl_cnt;
-                                    float s_tt = 0, num_a = 0, num_b = 0;
-                                    for(int k = 0; k < n_anc; k++) {
-                                        if( !inlier_flags[k] ) continue;
-                                        float ptx = (anc_tx[k] - uc_0) - mean_tx;
-                                        float pty = (anc_ty[k] - vc_0) - mean_ty;
-                                        float pcx = (anc_cx[k] - uc_0) - mean_cx;
-                                        float pcy = (anc_cy[k] - vc_0) - mean_cy;
-                                        s_tt += ptx * ptx + pty * pty;
-                                        num_a += ptx * pcx + pty * pcy;
-                                        num_b += ptx * pcy - pty * pcx;
-                                    }
-                                    if( s_tt > min_pair_dist_sq ) {
-                                        float ref_a = num_a / s_tt;
-                                        float ref_b = num_b / s_tt;
-                                        float sc = (float) Math.sqrt(ref_a * ref_a + ref_b * ref_b);
-                                        float ang = (float) Math.atan2(ref_b, ref_a);
-                                        if( sc >= 0.93f && sc <= 1.07f && Math.abs(ang) <= Math.toRadians(9.0) ) {
-                                            sim_a = ref_a;
-                                            sim_b = ref_b;
+                                if( w_tot > 0.0f ) {
+                                    mean_tx /= w_tot;
+                                    mean_ty /= w_tot;
+                                    mean_cx /= w_tot;
+                                    mean_cy /= w_tot;
+
+                                    float spread_sq = (inl_max_x - inl_min_x) * (inl_max_x - inl_min_x) +
+                                            (inl_max_y - inl_min_y) * (inl_max_y - inl_min_y);
+                                    if( inl_cnt >= 5 && spread_sq > min_pair_dist_sq * 2.0f ) {
+                                        float s_tt = 0, num_a = 0, num_b = 0;
+                                        for(int k = 0; k < n_anc; k++) {
+                                            if( !inlier_flags[k] ) continue;
+                                            float wk = anc_w[k];
+                                            float ptx = (anc_tx[k] - uc_0) - mean_tx;
+                                            float pty = (anc_ty[k] - vc_0) - mean_ty;
+                                            float pcx = (anc_cx[k] - uc_0) - mean_cx;
+                                            float pcy = (anc_cy[k] - vc_0) - mean_cy;
+                                            s_tt += wk * (ptx * ptx + pty * pty);
+                                            num_a += wk * (ptx * pcx + pty * pcy);
+                                            num_b += wk * (ptx * pcy - pty * pcx);
                                         }
-                                    }
-                                    sim_tx = mean_cx - (sim_a * mean_tx - sim_b * mean_ty);
-                                    sim_ty = mean_cy - (sim_b * mean_tx + sim_a * mean_ty);
-                                }
-                                else if( inl_cnt >= 2 ) {
-                                    sim_a = 1.0f;
-                                    sim_b = 0.0f;
-                                    sim_tx = (mean_cx - mean_tx) / inl_cnt;
-                                    sim_ty = (mean_cy - mean_ty) / inl_cnt;
-                                }
-
-                                // 5. Build smooth 9x9 Elastic Residual Mesh from inlier residuals to absorb handheld parallax & lens distortion!
-                                if( inl_cnt >= 3 ) {
-                                    float det = sim_a * sim_a + sim_b * sim_b;
-                                    float inv_a = sim_a / det;
-                                    float inv_b = sim_b / det;
-                                    float max_res = Math.max(6.0f, 0.008f * (float) f_pano);
-
-                                    float [] inl_cx = new float[inl_cnt];
-                                    float [] inl_cy = new float[inl_cnt];
-                                    float [] inl_rx = new float[inl_cnt];
-                                    float [] inl_ry = new float[inl_cnt];
-                                    int idx_i = 0;
-                                    for(int k = 0; k < n_anc; k++) {
-                                        if( !inlier_flags[k] ) continue;
-                                        float rx = anc_cx[k] - uc_0 - sim_tx;
-                                        float ry = anc_cy[k] - vc_0 - sim_ty;
-                                        float pred_src_x = uc_0 + inv_a * rx + inv_b * ry;
-                                        float pred_src_y = vc_0 - inv_b * rx + inv_a * ry;
-                                        float res_x = Math.max(-max_res, Math.min(max_res, anc_tx[k] - pred_src_x));
-                                        float res_y = Math.max(-max_res, Math.min(max_res, anc_ty[k] - pred_src_y));
-                                        inl_cx[idx_i] = anc_cx[k];
-                                        inl_cy[idx_i] = anc_cy[k];
-                                        inl_rx[idx_i] = res_x;
-                                        inl_ry[idx_i] = res_y;
-                                        idx_i++;
-                                    }
-
-                                    int m_px0 = Math.max(0, base_px0 + Math.round(sim_tx) - 32);
-                                    int m_px1 = Math.min(panorama_width - 1, base_px1 + Math.round(sim_tx) + 32);
-                                    int m_py0 = Math.max(0, base_py0 + Math.round(sim_ty) - 32);
-                                    int m_py1 = Math.min(panorama_height - 1, base_py1 + Math.round(sim_ty) + 32);
-                                    float sigma_sq = Math.max(20.0f * 20.0f, (0.08f * (float) f_pano) * (0.08f * (float) f_pano));
-                                    float prior_w = 0.35f / sigma_sq; // smoothly decays parallax warp to 0 outside overlap region
-
-                                    for(int my = 0; my < MESH_N; my++) {
-                                        float gy = m_py0 + (m_py1 - m_py0) * (my / (float) (MESH_N - 1));
-                                        for(int mx = 0; mx < MESH_N; mx++) {
-                                            float gx = m_px0 + (m_px1 - m_px0) * (mx / (float) (MESH_N - 1));
-                                            float w_sum = prior_w;
-                                            float rx_sum = 0.0f;
-                                            float ry_sum = 0.0f;
-                                            for(int k = 0; k < inl_cnt; k++) {
-                                                float dx = gx - inl_cx[k];
-                                                float dy = gy - inl_cy[k];
-                                                float w = 1.0f / (dx * dx + dy * dy + sigma_sq);
-                                                w_sum += w;
-                                                rx_sum += w * inl_rx[k];
-                                                ry_sum += w * inl_ry[k];
+                                        if( s_tt > min_pair_dist_sq ) {
+                                            float ref_a = num_a / s_tt;
+                                            float ref_b = num_b / s_tt;
+                                            float sc = (float) Math.sqrt(ref_a * ref_a + ref_b * ref_b);
+                                            float ang = (float) Math.atan2(ref_b, ref_a);
+                                            if( sc >= (1.0f - MAX_SCALE_DEV) && sc <= (1.0f + MAX_SCALE_DEV) && Math.abs(ang) <= MAX_ROT_RAD ) {
+                                                sim_a = ref_a;
+                                                sim_b = ref_b;
                                             }
-                                            mesh_dx[my * MESH_N + mx] = rx_sum / w_sum;
-                                            mesh_dy[my * MESH_N + mx] = ry_sum / w_sum;
                                         }
+                                        sim_tx = mean_cx - (sim_a * mean_tx - sim_b * mean_ty);
+                                        sim_ty = mean_cy - (sim_b * mean_tx + sim_a * mean_ty);
                                     }
-                                    has_mesh = true;
+                                    else {
+                                        sim_a = 1.0f;
+                                        sim_b = 0.0f;
+                                        sim_tx = mean_cx - mean_tx;
+                                        sim_ty = mean_cy - mean_ty;
+                                    }
+
+                                    tile_conf = Math.min(1.0f, 0.45f + 0.04f * inl_cnt);
+
+                                    // 5. Build smooth 9x9 Elastic Residual Mesh from >= 5 strong inliers to absorb handheld parallax
+                                    if( inl_cnt >= 5 ) {
+                                        float det_m = sim_a * sim_a + sim_b * sim_b;
+                                        float inv_am = sim_a / det_m;
+                                        float inv_bm = sim_b / det_m;
+                                        float max_res = Math.max(5.0f, 0.006f * (float) f_pano);
+
+                                        float [] inl_cx = new float[inl_cnt];
+                                        float [] inl_cy = new float[inl_cnt];
+                                        float [] inl_rx = new float[inl_cnt];
+                                        float [] inl_ry = new float[inl_cnt];
+                                        int idx_i = 0;
+                                        for(int k = 0; k < n_anc; k++) {
+                                            if( !inlier_flags[k] ) continue;
+                                            float rx = anc_cx[k] - uc_0 - sim_tx;
+                                            float ry = anc_cy[k] - vc_0 - sim_ty;
+                                            float pred_src_x = uc_0 + inv_am * rx + inv_bm * ry;
+                                            float pred_src_y = vc_0 - inv_bm * rx + inv_am * ry;
+                                            float res_x = Math.max(-max_res, Math.min(max_res, anc_tx[k] - pred_src_x));
+                                            float res_y = Math.max(-max_res, Math.min(max_res, anc_ty[k] - pred_src_y));
+                                            inl_cx[idx_i] = anc_cx[k];
+                                            inl_cy[idx_i] = anc_cy[k];
+                                            inl_rx[idx_i] = res_x;
+                                            inl_ry[idx_i] = res_y;
+                                            idx_i++;
+                                        }
+
+                                        int m_px0 = Math.max(0, base_px0 + Math.round(sim_tx) - 32);
+                                        int m_px1 = Math.min(panorama_width - 1, base_px1 + Math.round(sim_tx) + 32);
+                                        int m_py0 = Math.max(0, base_py0 + Math.round(sim_ty) - 32);
+                                        int m_py1 = Math.min(panorama_height - 1, base_py1 + Math.round(sim_ty) + 32);
+                                        float sigma_sq = Math.max(24.0f * 24.0f, (0.09f * (float) f_pano) * (0.09f * (float) f_pano));
+                                        float prior_w = 0.45f / sigma_sq; // smoothly decays parallax warp to 0 outside overlap region
+
+                                        for(int my = 0; my < MESH_N; my++) {
+                                            float gy = m_py0 + (m_py1 - m_py0) * (my / (float) (MESH_N - 1));
+                                            for(int mx = 0; mx < MESH_N; mx++) {
+                                                float gx = m_px0 + (m_px1 - m_px0) * (mx / (float) (MESH_N - 1));
+                                                float w_sum_m = prior_w;
+                                                float rx_sum = 0.0f;
+                                                float ry_sum = 0.0f;
+                                                for(int k = 0; k < inl_cnt; k++) {
+                                                    float dx = gx - inl_cx[k];
+                                                    float dy = gy - inl_cy[k];
+                                                    float w = 1.0f / (dx * dx + dy * dy + sigma_sq);
+                                                    w_sum_m += w;
+                                                    rx_sum += w * inl_rx[k];
+                                                    ry_sum += w * inl_ry[k];
+                                                }
+                                                mesh_dx[my * MESH_N + mx] = rx_sum / w_sum_m;
+                                                mesh_dy[my * MESH_N + mx] = ry_sum / w_sum_m;
+                                            }
+                                        }
+                                        has_mesh = true;
+                                    }
                                 }
                             }
+                            else if( best_coarse_score >= 0.35f ) {
+                                tile_conf = 0.35f;
+                            }
+                            else {
+                                // Ambiguous or featureless overlap (e.g., blank sky): hold neighbor prior cleanly
+                                sim_a = 1.0f;
+                                sim_b = 0.0f;
+                                sim_tx = prior_tx;
+                                sim_ty = prior_ty;
+                                tile_conf = 0.15f;
+                            }
                         }
+                        else if( best_coarse_score >= 0.35f ) {
+                            tile_conf = 0.35f;
+                        }
+                        else {
+                            sim_a = 1.0f;
+                            sim_b = 0.0f;
+                            sim_tx = prior_tx;
+                            sim_ty = prior_ty;
+                            tile_conf = 0.15f;
+                        }
+                    }
+                    else {
+                        tile_conf = 0.15f;
                     }
                 }
             }
 
-            // Update drift tracking for subsequent tiles in the grid
-            prev_tx = sim_tx;
-            prev_ty = sim_ty;
-            col_last_tx[grid_c] = sim_tx;
-            col_last_ty[grid_c] = sim_ty;
-            col_has_prev[grid_c] = true;
+            // Record tile drift & confidence in the 2D grid for neighboring tiles
+            placed_tx[grid_r][grid_c] = sim_tx;
+            placed_ty[grid_r][grid_c] = sim_ty;
+            placed_conf[grid_r][grid_c] = tile_conf;
+            placed_grid[grid_r][grid_c] = true;
 
             // Compute aligned destination bounding box on spherical canvas
             final float det = sim_a * sim_a + sim_b * sim_b;
@@ -4014,24 +5112,66 @@ public class PanoramaProcessor {
             float inv_mesh_w = (mesh_px1 > mesh_px0) ? ((MESH_N - 1.0f) / (mesh_px1 - mesh_px0)) : 0.0f;
             float inv_mesh_h = (mesh_py1 > mesh_py0) ? ((MESH_N - 1.0f) / (mesh_py1 - mesh_py0)) : 0.0f;
 
-            // 6. Compute RGB exposure & white-balance gains over aligned overlap
-            if( i > 0 && px1 > px0 && py1 > py0 ) {
-                long sr_t = 0, sg_t = 0, sb_t = 0;
-                long sr_c = 0, sg_c = 0, sb_c = 0;
+            // 6. Robust Linear-Light RGB Exposure + White-Balance + Tone-Curve LUT & 5x5 Local Vignetting/HDR Equalization
+            float inv_gain_w = (mesh_px1 > mesh_px0) ? ((GAIN_N - 1.0f) / (mesh_px1 - mesh_px0)) : 0.0f;
+            float inv_gain_h = (mesh_py1 > mesh_py0) ? ((GAIN_N - 1.0f) / (mesh_py1 - mesh_py0)) : 0.0f;
+            if( step > 0 && px1 > px0 && py1 > py0 ) {
+                final int GRID_S = 48;
+                final int MAX_SAMP = (GRID_S + 2) * (GRID_S + 2);
+                float [] s_log_y = new float[MAX_SAMP];
+                float [] s_log_r = new float[MAX_SAMP];
+                float [] s_log_g = new float[MAX_SAMP];
+                float [] s_log_b = new float[MAX_SAMP];
+                float [] s_log_lty = new float[MAX_SAMP];
+                float [] s_log_lcy = new float[MAX_SAMP];
+                float [] s_px = new float[MAX_SAMP];
+                float [] s_py = new float[MAX_SAMP];
+                int [] s_tr = new int[MAX_SAMP];
+                int [] s_tg = new int[MAX_SAMP];
+                int [] s_tb = new int[MAX_SAMP];
+                float [] s_lcy = new float[MAX_SAMP];
                 int g_cnt = 0;
-                int step_y = Math.max(1, (py1 - py0) / 32);
-                int step_x = Math.max(1, (px1 - px0) / 32);
-                for(int py = py0; py <= py1; py += step_y) {
+
+                int step_y = Math.max(1, (py1 - py0) / GRID_S);
+                int step_x = Math.max(1, (px1 - px0) / GRID_S);
+                for(int py = py0; py <= py1 && g_cnt < MAX_SAMP; py += step_y) {
                     IntBuffer g_slab = accum_slabs[py / rows_per_slab];
                     int roff = (py % rows_per_slab) * panorama_width;
-                    for(int px = px0; px <= px1; px += step_x) {
+                    int my_0 = 0;
+                    float my_frac = 0.0f, imy = 1.0f;
+                    if( has_mesh ) {
+                        float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (py - mesh_py0) * inv_mesh_h));
+                        my_0 = (int) my_f;
+                        my_frac = my_f - my_0;
+                        imy = 1.0f - my_frac;
+                    }
+                    for(int px = px0; px <= px1 && g_cnt < MAX_SAMP; px += step_x) {
                         int pk = g_slab.get(roff + px);
                         if( (pk & 0xFF000000) == 0 ) continue;
 
+                        int rc = (pk >>> 16) & 0xFF;
+                        int gc = (pk >>> 8) & 0xFF;
+                        int bc = pk & 0xFF;
+                        // Reject clipped highlights & crushed shadow floor where true exposure ratio is lost
+                        if( rc >= 244 || gc >= 244 || bc >= 244 || rc <= 10 || gc <= 10 || bc <= 10 ) continue;
+
                         float rx = px - uc_aligned;
                         float ry = py - vc_aligned;
-                        int spx = Math.round(uc_0 + inv_a * rx + inv_b * ry);
-                        int spy = Math.round(vc_0 - inv_b * rx + inv_a * ry);
+                        float spx_f = uc_0 + inv_a * rx + inv_b * ry;
+                        float spy_f = vc_0 - inv_b * rx + inv_a * ry;
+                        if( has_mesh ) {
+                            float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - mesh_px0) * inv_mesh_w));
+                            int mx_0 = (int) mx_f;
+                            float mx_frac = mx_f - mx_0;
+                            int m_idx = my_0 * MESH_N + mx_0;
+                            float imx = 1.0f - mx_frac;
+                            spx_f += (mesh_dx[m_idx] * imx + mesh_dx[m_idx + 1] * mx_frac) * imy +
+                                     (mesh_dx[m_idx + MESH_N] * imx + mesh_dx[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                            spy_f += (mesh_dy[m_idx] * imx + mesh_dy[m_idx + 1] * mx_frac) * imy +
+                                     (mesh_dy[m_idx + MESH_N] * imx + mesh_dy[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                        }
+                        int spx = Math.round(spx_f);
+                        int spy = Math.round(spy_f);
                         if( spx < 0 || spx >= panorama_width || spy < 0 || spy >= panorama_height ) continue;
 
                         float sp = sin_pitch_tab[spy];
@@ -4044,39 +5184,181 @@ public class PanoramaProcessor {
                         int bx = Math.round(half_bw + (R[0] * vwx + R[3] * sp + R[6] * vwz) * iz);
                         int by = Math.round(half_bh - (R[1] * vwx + R[4] * sp + R[7] * vwz) * iz);
                         if( bx >= 8 && bx < bitmap_width - 8 && by >= 8 && by < bitmap_height - 8 ) {
-                            int tc = tile_pixels.get(by * bitmap_width + bx);
-                            sr_t += (tc >> 16) & 0xFF;
-                            sg_t += (tc >> 8) & 0xFF;
-                            sb_t += tc & 0xFF;
-                            sr_c += (pk >>> 16) & 0xFF;
-                            sg_c += (pk >>> 8) & 0xFF;
-                            sb_c += pk & 0xFF;
+                            int t_idx = by * bitmap_width + bx;
+                            int tc = (tile_arr != null) ? tile_arr[t_idx] : tile_pixels.get(t_idx);
+                            int rt = (tc >>> 16) & 0xFF;
+                            int gt = (tc >>> 8) & 0xFF;
+                            int bt = tc & 0xFF;
+                            if( rt >= 244 || gt >= 244 || bt >= 244 || rt <= 10 || gt <= 10 || bt <= 10 ) continue;
+
+                            float ltr = SRGB_TO_LIN[rt], ltg = SRGB_TO_LIN[gt], ltb = SRGB_TO_LIN[bt];
+                            float lcr = SRGB_TO_LIN[rc], lcg = SRGB_TO_LIN[gc], lcb = SRGB_TO_LIN[bc];
+                            float lty = 0.2126f * ltr + 0.7152f * ltg + 0.0722f * ltb;
+                            float lcy = 0.2126f * lcr + 0.7152f * lcg + 0.0722f * lcb;
+                            if( lty <= 0.012f || lcy <= 0.012f ) continue;
+
+                            s_log_y[g_cnt] = (float) Math.log(lcy / lty);
+                            s_log_r[g_cnt] = (float) Math.log(lcr / ltr);
+                            s_log_g[g_cnt] = (float) Math.log(lcg / ltg);
+                            s_log_b[g_cnt] = (float) Math.log(lcb / ltb);
+                            s_log_lty[g_cnt] = (float) Math.log(lty);
+                            s_log_lcy[g_cnt] = (float) Math.log(lcy);
+                            s_px[g_cnt] = px;
+                            s_py[g_cnt] = py;
+                            s_tr[g_cnt] = rt;
+                            s_tg[g_cnt] = gt;
+                            s_tb[g_cnt] = bt;
+                            s_lcy[g_cnt] = lcy;
                             g_cnt++;
                         }
                     }
                 }
-                if( g_cnt >= 25 && sg_t > g_cnt * 6L ) {
-                    float raw_g = Math.max(0.75f, Math.min(1.33f, (float) sg_c / (float) sg_t));
-                    float raw_r = (sr_t > g_cnt * 6L) ? ((float) sr_c / (float) sr_t) : raw_g;
-                    float raw_b = (sb_t > g_cnt * 6L) ? ((float) sb_c / (float) sb_t) : raw_g;
-                    // Keep white-balance ratios tightly coupled (+/- 6%) to green gain to prevent color casts
-                    raw_r = Math.max(raw_g * 0.94f, Math.min(raw_g * 1.06f, raw_r));
-                    raw_b = Math.max(raw_g * 0.94f, Math.min(raw_g * 1.06f, raw_b));
-                    gain_g = 1.0f + 0.80f * (raw_g - 1.0f);
-                    gain_r = 1.0f + 0.80f * (raw_r - 1.0f);
-                    gain_b = 1.0f + 0.80f * (raw_b - 1.0f);
+
+                if( g_cnt >= 25 ) {
+                    // Pass 1: Robust median of log luminance ratio rejects moving objects, clouds, and parallax edges
+                    float [] sorted_y = Arrays.copyOf(s_log_y, g_cnt);
+                    Arrays.sort(sorted_y);
+                    float med_log_y = sorted_y[g_cnt / 2];
+
+                    double sum_lr = 0, sum_lg = 0, sum_lb = 0;
+                    double sum_x = 0, sum_y = 0, sum_xx = 0, sum_xy = 0;
+                    int inl_g = 0;
+                    boolean [] g_inl = new boolean[g_cnt];
+                    for(int k = 0; k < g_cnt; k++) {
+                        if( Math.abs(s_log_y[k] - med_log_y) <= 0.35f ) {
+                            g_inl[k] = true;
+                            sum_lr += s_log_r[k];
+                            sum_lg += s_log_g[k];
+                            sum_lb += s_log_b[k];
+                            double lx = s_log_lty[k];
+                            double ly = s_log_lcy[k];
+                            sum_x += lx;
+                            sum_y += ly;
+                            sum_xx += lx * lx;
+                            sum_xy += lx * ly;
+                            inl_g++;
+                        }
+                    }
+
+                    if( inl_g >= 20 ) {
+                        float conf_g = Math.min(1.0f, inl_g / 75.0f);
+
+                        // Gentle tone-curve gamma matching for ISP shadow-lift differences when overlap has broad dynamic range
+                        float gamma_adj = 1.0f;
+                        if( inl_g >= 60 ) {
+                            double mx = sum_x / inl_g;
+                            double my = sum_y / inl_g;
+                            double var_x = (sum_xx / inl_g) - mx * mx;
+                            if( var_x > 0.25 ) {
+                                double cov_xy = (sum_xy / inl_g) - mx * my;
+                                float raw_gamma = (float) (cov_xy / var_x);
+                                raw_gamma = Math.max(0.88f, Math.min(1.14f, raw_gamma));
+                                gamma_adj = 1.0f + 0.65f * conf_g * (raw_gamma - 1.0f);
+                            }
+                        }
+
+                        // Re-center RGB gains after gamma_adj so midtones match exactly
+                        double mean_lr, mean_lg, mean_lb;
+                        if( Math.abs(gamma_adj - 1.0f) > 1.0e-3f ) {
+                            double g_adj_r = 0, g_adj_g = 0, g_adj_b = 0;
+                            for(int k = 0; k < g_cnt; k++) {
+                                if( !g_inl[k] ) continue;
+                                g_adj_r += Math.log(SRGB_TO_LIN[s_tr[k]]);
+                                g_adj_g += Math.log(SRGB_TO_LIN[s_tg[k]]);
+                                g_adj_b += Math.log(SRGB_TO_LIN[s_tb[k]]);
+                            }
+                            double dg = 1.0 - gamma_adj;
+                            mean_lr = (sum_lr + dg * g_adj_r) / inl_g;
+                            mean_lg = (sum_lg + dg * g_adj_g) / inl_g;
+                            mean_lb = (sum_lb + dg * g_adj_b) / inl_g;
+                        }
+                        else {
+                            mean_lr = sum_lr / inl_g;
+                            mean_lg = sum_lg / inl_g;
+                            mean_lb = sum_lb / inl_g;
+                        }
+
+                        // Full 100% correction (scaled only by sample confidence) up to +/- 2.0 EV linear gain
+                        // so tiles metered differently by free-running AE (bright sky vs deep shade) equalize seamlessly
+                        float raw_lin_g = Math.max(0.25f, Math.min(4.0f, (float) Math.exp(mean_lg)));
+                        float raw_lin_r = (float) Math.exp(mean_lr);
+                        float raw_lin_b = (float) Math.exp(mean_lb);
+                        // Allow up to +/- 20% linear white-balance correction relative to green
+                        raw_lin_r = Math.max(raw_lin_g * 0.80f, Math.min(raw_lin_g * 1.20f, raw_lin_r));
+                        raw_lin_b = Math.max(raw_lin_g * 0.80f, Math.min(raw_lin_g * 1.20f, raw_lin_b));
+
+                        float lin_gain_g = (float) Math.exp(conf_g * Math.log(raw_lin_g));
+                        float lin_gain_r = (float) Math.exp(conf_g * Math.log(raw_lin_r));
+                        float lin_gain_b = (float) Math.exp(conf_g * Math.log(raw_lin_b));
+
+                        if( Math.abs(lin_gain_g - 1.0f) > 0.004f ||
+                            Math.abs(lin_gain_r - 1.0f) > 0.004f ||
+                            Math.abs(lin_gain_b - 1.0f) > 0.004f ||
+                            Math.abs(gamma_adj - 1.0f) > 0.004f ) {
+                            buildPhotometricChannelLut(lut_r, lin_gain_r, gamma_adj);
+                            buildPhotometricChannelLut(lut_g, lin_gain_g, gamma_adj);
+                            buildPhotometricChannelLut(lut_b, lin_gain_b, gamma_adj);
+                            apply_lut = true;
+                        }
+
+                        // Fit smooth 5x5 local brightness residual field to absorb lens vignetting & per-frame local HDR tone mapping
+                        if( inl_g >= 50 ) {
+                            float [] res_px = new float[inl_g];
+                            float [] res_py = new float[inl_g];
+                            float [] res_log = new float[inl_g];
+                            double res_sq_sum = 0.0;
+                            int ri = 0;
+                            for(int k = 0; k < g_cnt; k++) {
+                                if( !g_inl[k] ) continue;
+                                int mr = apply_lut ? lut_r[s_tr[k]] : s_tr[k];
+                                int mg = apply_lut ? lut_g[s_tg[k]] : s_tg[k];
+                                int mb = apply_lut ? lut_b[s_tb[k]] : s_tb[k];
+                                float mapped_y = 0.2126f * SRGB_TO_LIN[mr] + 0.7152f * SRGB_TO_LIN[mg] + 0.0722f * SRGB_TO_LIN[mb];
+                                if( mapped_y <= 0.012f ) continue;
+                                // Convert residual linear ratio to approximate sRGB multiplier log (gamma ~ 1/2.2)
+                                float log_srgb_res = (float) (Math.log(s_lcy[k] / mapped_y) / 2.2);
+                                log_srgb_res = Math.max(-0.14f, Math.min(0.14f, log_srgb_res));
+                                res_px[ri] = s_px[k];
+                                res_py[ri] = s_py[k];
+                                res_log[ri] = log_srgb_res;
+                                res_sq_sum += log_srgb_res * log_srgb_res;
+                                ri++;
+                            }
+                            if( ri >= 40 && Math.sqrt(res_sq_sum / ri) > 0.012 ) {
+                                float g_sigma_sq = Math.max(40.0f * 40.0f, (0.22f * (float) f_pano) * (0.22f * (float) f_pano));
+                                float g_prior_w = 1.2f / g_sigma_sq;
+                                for(int gy = 0; gy < GAIN_N; gy++) {
+                                    float pos_y = mesh_py0 + (mesh_py1 - mesh_py0) * (gy / (float) (GAIN_N - 1));
+                                    for(int gx = 0; gx < GAIN_N; gx++) {
+                                        float pos_x = mesh_px0 + (mesh_px1 - mesh_px0) * (gx / (float) (GAIN_N - 1));
+                                        float w_sum_g = g_prior_w;
+                                        float v_sum_g = 0.0f;
+                                        for(int k = 0; k < ri; k++) {
+                                            float dx = pos_x - res_px[k];
+                                            float dy = pos_y - res_py[k];
+                                            float w = 1.0f / (dx * dx + dy * dy + g_sigma_sq);
+                                            w_sum_g += w;
+                                            v_sum_g += w * res_log[k];
+                                        }
+                                        float local_mul = (float) Math.exp(v_sum_g / w_sum_g);
+                                        local_mul = Math.max(0.86f, Math.min(1.16f, local_mul));
+                                        gain_grid_fp[gy * GAIN_N + gx] = Math.round(local_mul * 256.0f);
+                                    }
+                                }
+                                has_gain_grid = true;
+                            }
+                        }
+                    }
                 }
             }
+            final long tile_aligned_ms = System.currentTimeMillis();
 
-            // 7. Multi-Core Render Tile i using Voronoi Nearest-Center Ownership + 4x4 Catmull-Rom Bicubic Sharp Resampling
+            // 7. Multi-Core Render Tile i using Voronoi Nearest-Center Ownership + Fast Packed-RB Bilinear Resampling
             final int max_bx = bitmap_width - 2;
             final int max_by = bitmap_height - 2;
-            final int bicubic_max_ix = bitmap_width - 3;
-            final int bicubic_max_iy = bitmap_height - 3;
-            final int gain_r_fp = Math.round(gain_r * 256.0f);
-            final int gain_g_fp = Math.round(gain_g * 256.0f);
-            final int gain_b_fp = Math.round(gain_b * 256.0f);
-            final boolean apply_gain = (gain_r_fp != 256 || gain_g_fp != 256 || gain_b_fp != 256);
+            final boolean f_apply_lut = apply_lut;
+            final boolean f_has_gain_grid = has_gain_grid;
+            final float f_inv_gain_w = inv_gain_w, f_inv_gain_h = inv_gain_h;
 
             final float r0 = R[0], r1 = R[1], r2 = R[2];
             final float r3 = R[3], r4 = R[4], r5 = R[5];
@@ -4087,250 +5369,251 @@ public class PanoramaProcessor {
             final boolean f_has_mesh = has_mesh;
             final float [] f_mesh_dx = mesh_dx;
             final float [] f_mesh_dy = mesh_dy;
-            final int f_px0 = px0, f_px1 = px1;
+            final int f_px0 = px0;
             final int f_mesh_px0 = mesh_px0, f_mesh_py0 = mesh_py0;
             final float f_inv_mesh_w = inv_mesh_w, f_inv_mesh_h = inv_mesh_h;
+            final int [] f_tile_arr = tile_arr;
             final IntBuffer f_tile_pixels = tile_pixels;
             final float [] f_sin_yaw = sin_yaw_tab;
             final float [] f_cos_yaw = cos_yaw_tab;
             final float [] f_sin_pitch = sin_pitch_tab;
             final float [] f_cos_pitch = cos_pitch_tab;
 
-            int total_rows = py1 - py0 + 1;
-            int n_threads = (total_rows >= 64) ? Math.min(8, Math.max(1, Runtime.getRuntime().availableProcessors())) : 1;
-            Thread [] workers = (n_threads > 1) ? new Thread[n_threads - 1] : null;
-            final int chunk_rows = (total_rows + n_threads - 1) / n_threads;
+            final int total_rows = py1 - py0 + 1;
+            final int n_tasks = (total_rows >= 32 && worker_pool != null) ? worker_pool_size : 1;
+            final int row_w = px1 - f_px0 + 1;
+            final float skip_margin = seam_half_width + q_to_dist;
+            final int f_py1 = py1;
+            final AtomicInteger next_py = new AtomicInteger(py0);
+            final int ROW_BATCH = 32;
 
-            final int row_w = f_px1 - f_px0 + 1;
-            final float fast_skip_thresh = -(seam_half_width + q_to_dist);
-
-            for(int t_id = 0; t_id < n_threads; t_id++) {
-                final int y_start = py0 + t_id * chunk_rows;
-                final int y_end = Math.min(py1, y_start + chunk_rows - 1);
-                if( y_start > y_end || row_w <= 0 ) continue;
-
-                Runnable slice_task = () -> {
-                    final int [] lut = BICUBIC_LUT;
+            if( total_rows > 0 && row_w > 0 ) {
+                runParallel(worker_pool, n_tasks, () -> {
                     final int [] canvas_row = new int[row_w];
                     int cur_slab_idx = -1;
                     IntBuffer worker_slab = null;
 
-                    for(int py = y_start; py <= y_end; py++) {
-                        float ry = py - vc_aligned;
-                        int slab_idx = py / rows_per_slab;
-                        if( slab_idx != cur_slab_idx ) {
-                            worker_slab = accum_slabs[slab_idx].duplicate();
-                            cur_slab_idx = slab_idx;
-                        }
-                        int row_start = (py % rows_per_slab) * panorama_width + f_px0;
-                        worker_slab.position(row_start);
-                        worker_slab.get(canvas_row, 0, row_w);
-                        boolean row_dirty = false;
+                    while( true ) {
+                        int y_start = next_py.getAndAdd(ROW_BATCH);
+                        if( y_start > f_py1 ) break;
+                        int y_end = Math.min(f_py1, y_start + ROW_BATCH - 1);
 
-                        int my_0 = 0;
-                        float my_frac = 0.0f;
-                        if( f_has_mesh ) {
-                            float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (py - f_mesh_py0) * f_inv_mesh_h));
-                            my_0 = (int) my_f;
-                            my_frac = my_f - my_0;
-                        }
+                        for(int py = y_start; py <= y_end; py++) {
+                            float ry = py - vc_aligned;
+                            float ry_sq = ry * ry;
+                            float row_src_px_base = uc_0 + inv_b * ry;
+                            float row_src_py_base = vc_0 + inv_a * ry;
 
-                        for(int rx_idx = 0; rx_idx < row_w; rx_idx++) {
-                            int px = f_px0 + rx_idx;
-                            float rx = px - uc_aligned;
-                            float dist_new_f = (float) Math.sqrt(rx * rx + ry * ry);
-
-                            int pk = canvas_row[rx_idx];
-                            int q_old = pk >>> 24;
-                            float dist_old_f = 0.0f;
-                            if( q_old != 0 ) {
-                                dist_old_f = (q_old - 1) * q_to_dist;
-                                // Fast Voronoi skip: pixel belongs deeply to an already-placed closer tile!
-                                if( dist_old_f - dist_new_f <= fast_skip_thresh ) {
-                                    continue;
-                                }
+                            int slab_idx = py / rows_per_slab;
+                            if( slab_idx != cur_slab_idx ) {
+                                worker_slab = accum_slabs[slab_idx].duplicate();
+                                cur_slab_idx = slab_idx;
                             }
+                            int row_start = (py % rows_per_slab) * panorama_width + f_px0;
+                            worker_slab.position(row_start);
+                            worker_slab.get(canvas_row, 0, row_w);
+                            boolean row_dirty = false;
 
-                            float src_px = uc_0 + inv_a * rx + inv_b * ry;
-                            float src_py = vc_0 - inv_b * rx + inv_a * ry;
-
+                            int my_0 = 0;
+                            float my_frac = 0.0f;
+                            float imy = 1.0f;
                             if( f_has_mesh ) {
-                                float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - f_mesh_px0) * f_inv_mesh_w));
-                                int mx_0 = (int) mx_f;
-                                float mx_frac = mx_f - mx_0;
-                                int m_idx = my_0 * MESH_N + mx_0;
-                                float imx = 1.0f - mx_frac;
-                                float imy = 1.0f - my_frac;
-                                float cdx = (f_mesh_dx[m_idx] * imx + f_mesh_dx[m_idx + 1] * mx_frac) * imy +
-                                            (f_mesh_dx[m_idx + MESH_N] * imx + f_mesh_dx[m_idx + MESH_N + 1] * mx_frac) * my_frac;
-                                float cdy = (f_mesh_dy[m_idx] * imx + f_mesh_dy[m_idx + 1] * mx_frac) * imy +
-                                            (f_mesh_dy[m_idx + MESH_N] * imx + f_mesh_dy[m_idx + MESH_N + 1] * mx_frac) * my_frac;
-                                src_px += cdx;
-                                src_py += cdy;
+                                float my_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (py - f_mesh_py0) * f_inv_mesh_h));
+                                my_0 = (int) my_f;
+                                my_frac = my_f - my_0;
+                                imy = 1.0f - my_frac;
                             }
 
-                            if( src_px < 0.0f || src_px >= (float) panorama_width || src_py < 0.0f || src_py >= (float) panorama_height )
-                                continue;
+                            int gy_0 = 0;
+                            float gy_frac = 0.0f, igy = 1.0f;
+                            if( f_has_gain_grid ) {
+                                float gy_f = Math.max(0.0f, Math.min(GAIN_N - 1.001f, (py - f_mesh_py0) * f_inv_gain_h));
+                                gy_0 = (int) gy_f;
+                                gy_frac = gy_f - gy_0;
+                                igy = 1.0f - gy_frac;
+                            }
 
-                            // Sub-pixel linear interpolation on precomputed yaw/pitch trig tables
-                            int isx = Math.min((int) src_px, panorama_width - 1);
-                            float fsx = src_px - isx;
-                            float sy = f_sin_yaw[isx] + fsx * (f_sin_yaw[isx + 1] - f_sin_yaw[isx]);
-                            float cy = f_cos_yaw[isx] + fsx * (f_cos_yaw[isx + 1] - f_cos_yaw[isx]);
+                            for(int rx_idx = 0; rx_idx < row_w; rx_idx++) {
+                                int px = f_px0 + rx_idx;
+                                float rx = px - uc_aligned;
+                                float dist_new_sq = rx * rx + ry_sq;
 
-                            int isy = Math.min((int) src_py, panorama_height - 1);
-                            float fsy = src_py - isy;
-                            float sp = f_sin_pitch[isy] + fsy * (f_sin_pitch[isy + 1] - f_sin_pitch[isy]);
-                            float cp = f_cos_pitch[isy] + fsy * (f_cos_pitch[isy + 1] - f_cos_pitch[isy]);
-
-                            float vwx = sy * cp;
-                            float vwz = -cy * cp;
-
-                            float vlz = r2 * vwx + r5 * sp + r8 * vwz;
-                            if( vlz >= -1.0e-4f )
-                                continue;
-
-                            float inv_z = -f_cam_f / vlz;
-                            float bx = half_bw + (r0 * vwx + r3 * sp + r6 * vwz) * inv_z;
-                            float by = half_bh - (r1 * vwx + r4 * sp + r7 * vwz) * inv_z;
-
-                            if( bx < 0.0f || bx > max_bx || by < 0.0f || by > max_by )
-                                continue;
-
-                            int ix = (int) bx;
-                            int iy = (int) by;
-                            int fx = (int) ((bx - ix) * 256.0f);
-                            int fy = (int) ((by - iy) * 256.0f);
-
-                            int cr, cg, cb;
-                            if( ix >= 1 && ix <= bicubic_max_ix && iy >= 1 && iy <= bicubic_max_iy ) {
-                                // 4x4 Catmull-Rom Bicubic sharp spline resampling (preserves crisp micro-contrast at 100-400MP!)
-                                int lx = fx << 2;
-                                int wx0 = lut[lx], wx1 = lut[lx + 1], wx2 = lut[lx + 2], wx3 = lut[lx + 3];
-                                int ly = fy << 2;
-                                int wy0 = lut[ly], wy1 = lut[ly + 1], wy2 = lut[ly + 2], wy3 = lut[ly + 3];
-
-                                int acc_r = 0, acc_g = 0, acc_b = 0;
-                                int row_base = (iy - 1) * bitmap_width + (ix - 1);
-                                for(int ky = 0; ky < 4; ky++) {
-                                    int wy = (ky == 0) ? wy0 : ((ky == 1) ? wy1 : ((ky == 2) ? wy2 : wy3));
-                                    int c0 = f_tile_pixels.get(row_base);
-                                    int c1 = f_tile_pixels.get(row_base + 1);
-                                    int c2 = f_tile_pixels.get(row_base + 2);
-                                    int c3 = f_tile_pixels.get(row_base + 3);
-                                    int hr = ((c0 >> 16) & 0xFF) * wx0 + ((c1 >> 16) & 0xFF) * wx1 +
-                                             ((c2 >> 16) & 0xFF) * wx2 + ((c3 >> 16) & 0xFF) * wx3;
-                                    int hg = ((c0 >> 8) & 0xFF) * wx0 + ((c1 >> 8) & 0xFF) * wx1 +
-                                             ((c2 >> 8) & 0xFF) * wx2 + ((c3 >> 8) & 0xFF) * wx3;
-                                    int hb = (c0 & 0xFF) * wx0 + (c1 & 0xFF) * wx1 +
-                                             (c2 & 0xFF) * wx2 + (c3 & 0xFF) * wx3;
-                                    acc_r += hr * wy;
-                                    acc_g += hg * wy;
-                                    acc_b += hb * wy;
-                                    row_base += bitmap_width;
+                                int pk = canvas_row[rx_idx];
+                                int q_old = pk >>> 24;
+                                float dist_old_f = 0.0f;
+                                if( q_old != 0 ) {
+                                    dist_old_f = (q_old - 1) * q_to_dist;
+                                    // Fast squared-distance Voronoi skip before Math.sqrt() or projection
+                                    float skip_lim = dist_old_f + skip_margin;
+                                    if( dist_new_sq >= skip_lim * skip_lim ) {
+                                        continue;
+                                    }
                                 }
-                                cr = Math.max(0, Math.min(255, (acc_r + (1 << 19)) >> 20));
-                                cg = Math.max(0, Math.min(255, (acc_g + (1 << 19)) >> 20));
-                                cb = Math.max(0, Math.min(255, (acc_b + (1 << 19)) >> 20));
-                            }
-                            else {
-                                // 1-px tile perimeter fallback: 2x2 bilinear
-                                int ifx = 256 - fx;
-                                int ify = 256 - fy;
+
+                                float src_px = row_src_px_base + inv_a * rx;
+                                float src_py = row_src_py_base - inv_b * rx;
+
+                                if( f_has_mesh ) {
+                                    float mx_f = Math.max(0.0f, Math.min(MESH_N - 1.001f, (px - f_mesh_px0) * f_inv_mesh_w));
+                                    int mx_0 = (int) mx_f;
+                                    float mx_frac = mx_f - mx_0;
+                                    int m_idx = my_0 * MESH_N + mx_0;
+                                    float imx = 1.0f - mx_frac;
+                                    float cdx = (f_mesh_dx[m_idx] * imx + f_mesh_dx[m_idx + 1] * mx_frac) * imy +
+                                                (f_mesh_dx[m_idx + MESH_N] * imx + f_mesh_dx[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                                    float cdy = (f_mesh_dy[m_idx] * imx + f_mesh_dy[m_idx + 1] * mx_frac) * imy +
+                                                (f_mesh_dy[m_idx + MESH_N] * imx + f_mesh_dy[m_idx + MESH_N + 1] * mx_frac) * my_frac;
+                                    src_px += cdx;
+                                    src_py += cdy;
+                                }
+
+                                if( src_px < 0.0f || src_px >= (float) panorama_width || src_py < 0.0f || src_py >= (float) panorama_height )
+                                    continue;
+
+                                // Sub-pixel linear interpolation on precomputed yaw/pitch trig tables
+                                int isx = (int) src_px;
+                                if( isx >= panorama_width ) isx = panorama_width - 1;
+                                float fsx = src_px - isx;
+                                float sy = f_sin_yaw[isx] + fsx * (f_sin_yaw[isx + 1] - f_sin_yaw[isx]);
+                                float cy = f_cos_yaw[isx] + fsx * (f_cos_yaw[isx + 1] - f_cos_yaw[isx]);
+
+                                int isy = (int) src_py;
+                                if( isy >= panorama_height ) isy = panorama_height - 1;
+                                float fsy = src_py - isy;
+                                float sp = f_sin_pitch[isy] + fsy * (f_sin_pitch[isy + 1] - f_sin_pitch[isy]);
+                                float cp = f_cos_pitch[isy] + fsy * (f_cos_pitch[isy + 1] - f_cos_pitch[isy]);
+
+                                float vwx = sy * cp;
+                                float vwz = -cy * cp;
+
+                                float vlz = r2 * vwx + r5 * sp + r8 * vwz;
+                                if( vlz >= -1.0e-4f )
+                                    continue;
+
+                                float inv_z = -f_cam_f / vlz;
+                                float bx = half_bw + (r0 * vwx + r3 * sp + r6 * vwz) * inv_z;
+                                float by = half_bh - (r1 * vwx + r4 * sp + r7 * vwz) * inv_z;
+
+                                if( bx < 0.0f || bx > max_bx || by < 0.0f || by > max_by )
+                                    continue;
+
+                                int ix = (int) bx;
+                                int iy = (int) by;
+                                int fx = (int) ((bx - ix) * 256.0f);
+                                int fy = (int) ((by - iy) * 256.0f);
                                 int p_idx = iy * bitmap_width + ix;
-                                int c00 = f_tile_pixels.get(p_idx);
-                                int c10 = f_tile_pixels.get(p_idx + 1);
-                                int c01 = f_tile_pixels.get(p_idx + bitmap_width);
-                                int c11 = f_tile_pixels.get(p_idx + bitmap_width + 1);
-                                int w00 = ifx * ify, w10 = fx * ify, w01 = ifx * fy, w11 = fx * fy;
-                                cr = (((c00 >> 16) & 0xFF) * w00 + ((c10 >> 16) & 0xFF) * w10 +
-                                      ((c01 >> 16) & 0xFF) * w01 + ((c11 >> 16) & 0xFF) * w11) >> 16;
-                                cg = (((c00 >> 8) & 0xFF) * w00 + ((c10 >> 8) & 0xFF) * w10 +
-                                      ((c01 >> 8) & 0xFF) * w01 + ((c11 >> 8) & 0xFF) * w11) >> 16;
-                                cb = ((c00 & 0xFF) * w00 + (c10 & 0xFF) * w10 +
-                                      (c01 & 0xFF) * w01 + (c11 & 0xFF) * w11) >> 16;
-                            }
 
-                            if( apply_gain ) {
-                                cr = Math.min(255, (cr * gain_r_fp) >> 8);
-                                cg = Math.min(255, (cg * gain_g_fp) >> 8);
-                                cb = Math.min(255, (cb * gain_b_fp) >> 8);
-                            }
+                                int c00, c10, c01, c11;
+                                if( f_tile_arr != null ) {
+                                    c00 = f_tile_arr[p_idx];
+                                    c10 = f_tile_arr[p_idx + 1];
+                                    c01 = f_tile_arr[p_idx + bitmap_width];
+                                    c11 = f_tile_arr[p_idx + bitmap_width + 1];
+                                }
+                                else {
+                                    c00 = f_tile_pixels.get(p_idx);
+                                    c10 = f_tile_pixels.get(p_idx + 1);
+                                    c01 = f_tile_pixels.get(p_idx + bitmap_width);
+                                    c11 = f_tile_pixels.get(p_idx + bitmap_width + 1);
+                                }
 
-                            if( q_old == 0 ) {
-                                int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
-                                canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
-                                row_dirty = true;
-                            }
-                            else {
-                                float delta = dist_old_f - dist_new_f;
-                                if( delta <= -seam_half_width ) continue;
-                                float edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
-                                float edge_guard = (edge_dist < edge_feather_px) ? (edge_dist * inv_edge_feather) : 1.0f;
+                                // Fast packed-RB separable 2x2 bilinear resampling (4 taps vs 16-tap bicubic)
+                                int rgb = bilinearSamplePackedRgb(c00, c10, c01, c11, fx, fy);
+                                int cr = (rgb >>> 16) & 0xFF;
+                                int cg = (rgb >>> 8) & 0xFF;
+                                int cb = rgb & 0xFF;
 
-                                if( delta >= seam_half_width && edge_guard >= 0.999f ) {
+                                if( f_apply_lut ) {
+                                    cr = lut_r[cr];
+                                    cg = lut_g[cg];
+                                    cb = lut_b[cb];
+                                }
+                                if( f_has_gain_grid ) {
+                                    float gx_f = Math.max(0.0f, Math.min(GAIN_N - 1.001f, (px - f_mesh_px0) * f_inv_gain_w));
+                                    int gx_0 = (int) gx_f;
+                                    float gx_frac = gx_f - gx_0;
+                                    float igx = 1.0f - gx_frac;
+                                    int g_idx = gy_0 * GAIN_N + gx_0;
+                                    int g_fp = Math.round(
+                                            (gain_grid_fp[g_idx] * igx + gain_grid_fp[g_idx + 1] * gx_frac) * igy +
+                                            (gain_grid_fp[g_idx + GAIN_N] * igx + gain_grid_fp[g_idx + GAIN_N + 1] * gx_frac) * gy_frac);
+                                    if( g_fp != 256 ) {
+                                        cr = Math.min(255, (cr * g_fp + 128) >> 8);
+                                        cg = Math.min(255, (cg * g_fp + 128) >> 8);
+                                        cb = Math.min(255, (cb * g_fp + 128) >> 8);
+                                    }
+                                }
+
+                                float dist_new_f = (float) Math.sqrt(dist_new_sq);
+
+                                if( q_old == 0 ) {
                                     int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
                                     canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
                                     row_dirty = true;
                                 }
                                 else {
-                                    int r_old = (pk >>> 16) & 0xFF;
-                                    int g_old = (pk >>> 8) & 0xFF;
-                                    int b_old = pk & 0xFF;
+                                    float delta = dist_old_f - dist_new_f;
+                                    if( delta <= -seam_half_width ) continue;
+                                    float edge_dist = Math.min(Math.min(bx, max_bx - bx), Math.min(by, max_by - by));
+                                    float edge_guard = (edge_dist < edge_feather_px) ? (edge_dist * inv_edge_feather) : 1.0f;
 
-                                    float t = (delta >= seam_half_width) ? 1.0f : ((delta + seam_half_width) * inv_seam_2hw);
-                                    int cdiff = Math.abs(cr - r_old) + Math.abs(cg - g_old) + Math.abs(cb - b_old);
-                                    if( cdiff > 24 && t < 1.0f ) {
-                                        float steep = 1.0f + (cdiff - 24) * (1.0f / 42.0f);
-                                        t = Math.max(0.0f, Math.min(1.0f, 0.5f + (t - 0.5f) * steep));
+                                    if( delta >= seam_half_width && edge_guard >= 0.999f ) {
+                                        int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                        canvas_row[rx_idx] = (q_new << 24) | (cr << 16) | (cg << 8) | cb;
+                                        row_dirty = true;
                                     }
-                                    float alpha = t * t * (3.0f - 2.0f * t) * edge_guard;
-                                    int ia = Math.round(alpha * 256.0f);
-                                    if( ia <= 0 ) continue;
+                                    else {
+                                        int r_old = (pk >>> 16) & 0xFF;
+                                        int g_old = (pk >>> 8) & 0xFF;
+                                        int b_old = pk & 0xFF;
 
-                                    int out_r = r_old + (((cr - r_old) * ia) >> 8);
-                                    int out_g = g_old + (((cg - g_old) * ia) >> 8);
-                                    int out_b = b_old + (((cb - b_old) * ia) >> 8);
-                                    int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
-                                    int out_q = (ia >= 128) ? Math.min(q_old, q_new) : q_old;
+                                        float t = (delta >= seam_half_width) ? 1.0f : ((delta + seam_half_width) * inv_seam_2hw);
+                                        int cdiff = Math.abs(cr - r_old) + Math.abs(cg - g_old) + Math.abs(cb - b_old);
+                                        // Only steepen seam for true moving-object/structural mismatches, never for gentle exposure/sky transitions
+                                        if( cdiff > 65 && t < 1.0f ) {
+                                            float steep = 1.0f + (cdiff - 65) * (1.0f / 75.0f);
+                                            t = Math.max(0.0f, Math.min(1.0f, 0.5f + (t - 0.5f) * steep));
+                                        }
+                                        float alpha = t * t * (3.0f - 2.0f * t) * edge_guard;
+                                        int ia = Math.round(alpha * 256.0f);
+                                        if( ia <= 0 ) continue;
 
-                                    canvas_row[rx_idx] = (out_q << 24) | (out_r << 16) | (out_g << 8) | out_b;
-                                    row_dirty = true;
+                                        int out_r = r_old + (((cr - r_old) * ia) >> 8);
+                                        int out_g = g_old + (((cg - g_old) * ia) >> 8);
+                                        int out_b = b_old + (((cb - b_old) * ia) >> 8);
+                                        int q_new = encodeVoronoiDistQ(dist_new_f, dist_to_q, px, py);
+                                        int out_q = (ia >= 128) ? Math.min(q_old, q_new) : q_old;
+
+                                        canvas_row[rx_idx] = (out_q << 24) | (out_r << 16) | (out_g << 8) | out_b;
+                                        row_dirty = true;
+                                    }
                                 }
                             }
-                        }
 
-                        if( row_dirty ) {
-                            worker_slab.position(row_start);
-                            worker_slab.put(canvas_row, 0, row_w);
+                            if( row_dirty ) {
+                                worker_slab.position(row_start);
+                                worker_slab.put(canvas_row, 0, row_w);
+                            }
                         }
                     }
-                };
-
-                if( t_id < n_threads - 1 ) {
-                    workers[t_id] = new Thread(slice_task, "SuperPanoWorker-" + t_id);
-                    workers[t_id].start();
-                }
-                else {
-                    slice_task.run();
-                }
+                });
             }
 
-            if( workers != null ) {
-                for(Thread w : workers) {
-                    if( w != null ) {
-                        try {
-                            w.join();
-                        }
-                        catch(InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
-                }
+            if( MyDebug.LOG ) {
+                long tile_done_ms = System.currentTimeMillis();
+                Log.d(TAG, "Super Panorama tile " + (step + 1) + "/" + tile_order.length +
+                        " (cap=" + i + " r=" + grid_r + " c=" + grid_c + ")" +
+                        " load=" + (tile_loaded_ms - tile_start_ms) + "ms" +
+                        " align=" + (tile_aligned_ms - tile_loaded_ms) + "ms" +
+                        " render=" + (tile_done_ms - tile_aligned_ms) + "ms" +
+                        " conf=" + tile_conf +
+                        " (threads=" + n_tasks + ", arrayPath=" + (tile_arr != null) + ")");
             }
         }
 
-        // Synchronously unmap & close single-tile off-heap SharedMemory & release trig tables BEFORE allocating final Bitmap!
+        // Release single-tile pixel buffers + trig tables BEFORE cropping & allocating final Bitmap
+        //noinspection UnusedAssignment
+        tile_arr = null;
         //noinspection UnusedAssignment
         tile_pixels = null;
         if( tile_mem != null ) {
@@ -4348,83 +5631,29 @@ public class PanoramaProcessor {
         //noinspection UnusedAssignment
         cos_pitch_tab = null;
 
-        // Determine output crop rectangle (row-buffered bulk IntBuffer reads for 10x speed on 200-400MP canvases)
-        int crop_x0 = 0, crop_y0 = 0, crop_x1 = panorama_width - 1, crop_y1 = panorama_height - 1;
-        int [] scan_row = new int[panorama_width];
-        if( crop ) {
-            // Exact O(W*H) Largest Inscribed Valid Rectangle via monotonic histogram stack
-            int [] heights = new int[panorama_width];
-            int [] stack = new int[panorama_width + 1];
-            long best_area = 0L;
-
-            int cur_scan_slab = -1;
-            IntBuffer scan_buf = null;
-            for(int y = 0; y < panorama_height; y++) {
-                int s_idx = y / rows_per_slab;
-                if( s_idx != cur_scan_slab ) {
-                    scan_buf = accum_slabs[s_idx].duplicate();
-                    cur_scan_slab = s_idx;
-                }
-                scan_buf.position((y % rows_per_slab) * panorama_width);
-                scan_buf.get(scan_row, 0, panorama_width);
-                for(int x = 0; x < panorama_width; x++) {
-                    heights[x] = ((scan_row[x] & 0xFF000000) != 0) ? (heights[x] + 1) : 0;
-                }
-                int top = -1;
-                for(int x = 0; x <= panorama_width; x++) {
-                    int cur_h = (x == panorama_width) ? 0 : heights[x];
-                    while( top >= 0 && cur_h < heights[stack[top]] ) {
-                        int h = heights[stack[top--]];
-                        int left = (top < 0) ? 0 : (stack[top] + 1);
-                        int right = x - 1;
-                        long area = (long) (right - left + 1) * (long) h;
-                        if( area > best_area ) {
-                            best_area = area;
-                            crop_x0 = left;
-                            crop_x1 = right;
-                            crop_y1 = y;
-                            crop_y0 = y - h + 1;
-                        }
-                    }
-                    stack[++top] = x;
-                }
-            }
-
-            if( best_area == 0L || crop_x1 <= crop_x0 || crop_y1 <= crop_y0 ) {
-                throw new PanoramaProcessorException(PanoramaProcessorException.FAILED_TO_CROP);
-            }
+        if( progress_listener != null ) {
+            progress_listener.onProgress("Cropping");
         }
-        else {
-            // Uncropped mode: still trim completely empty outer margin padding
-            int min_x = panorama_width, max_x = -1, min_y = panorama_height, max_y = -1;
-            int cur_scan_slab = -1;
-            IntBuffer scan_buf = null;
-            for(int y = 0; y < panorama_height; y++) {
-                int s_idx = y / rows_per_slab;
-                if( s_idx != cur_scan_slab ) {
-                    scan_buf = accum_slabs[s_idx].duplicate();
-                    cur_scan_slab = s_idx;
-                }
-                scan_buf.position((y % rows_per_slab) * panorama_width);
-                scan_buf.get(scan_row, 0, panorama_width);
-                for(int x = 0; x < panorama_width; x++) {
-                    if( (scan_row[x] & 0xFF000000) != 0 ) {
-                        if( x < min_x ) min_x = x;
-                        if( x > max_x ) max_x = x;
-                        if( y < min_y ) min_y = y;
-                        if( y > max_y ) max_y = y;
-                    }
-                }
-            }
-            if( max_x >= min_x && max_y >= min_y ) {
-                crop_x0 = min_x;
-                crop_x1 = max_x;
-                crop_y0 = min_y;
-                crop_y1 = max_y;
-            }
+        final long crop_start_ms = System.currentTimeMillis();
+
+        // Multi-core coarse-grid + exact 1-px edge-expanded crop rectangle (~100x faster than single-core 100MP histogram)
+        int [] crop_rect = computeSuperPanoramaCropRect(
+                accum_slabs, panorama_width, panorama_height, rows_per_slab, crop,
+                worker_pool, worker_pool_size);
+
+        // Shut down worker pool now before allocating final_panorama Bitmap
+        if( worker_pool != null ) {
+            worker_pool.shutdownNow();
+            worker_pool = null;
         }
-        //noinspection UnusedAssignment
-        scan_row = null;
+
+        if( crop_rect == null ) {
+            throw new PanoramaProcessorException(PanoramaProcessorException.FAILED_TO_CROP);
+        }
+        int crop_x0 = crop_rect[0];
+        int crop_y0 = crop_rect[1];
+        int crop_x1 = crop_rect[2];
+        int crop_y1 = crop_rect[3];
 
         // Synchronously unmap & close any off-heap slabs outside [crop_y0 .. crop_y1] BEFORE allocating final_panorama!
         int first_used_slab = crop_y0 / rows_per_slab;
@@ -4456,53 +5685,88 @@ public class PanoramaProcessor {
             final_panorama = Bitmap.createBitmap(out_w, out_h, Bitmap.Config.ARGB_8888);
         }
 
-        int [] row_pixels = new int[out_w];
-        int [] src_row_buf = (downsample > 1) ? new int[crop_x1 - crop_x0 + 1] : row_pixels;
+        if( progress_listener != null ) {
+            progress_listener.onProgress("Finalizing");
+        }
+        final long copy_start_ms = System.currentTimeMillis();
+
+        final int strip_rows = Math.min(64, out_h);
+        int [] strip_pixels = new int[out_w * strip_rows];
         int crop_w = crop_x1 - crop_x0 + 1;
+        int [] src_row_buf = (downsample > 1) ? new int[crop_w] : null;
 
         int active_slab = first_used_slab;
         IntBuffer transfer_slab = accum_slabs[active_slab].duplicate();
-        for(int y = 0; y < out_h; y++) {
-            int src_y = crop_y0 + y * downsample;
-            int slab_idx = src_y / rows_per_slab;
-            if( slab_idx > active_slab ) {
-                // Synchronously unmap & free completed 32MB off-heap SharedMemory slabs as rows fault into final_panorama,
-                // keeping physical RSS flat (~1.05x) instead of doubling!
-                for(int s = active_slab; s < slab_idx; s++) {
-                    accum_slabs[s] = null;
-                    if( slab_mem[s] != null ) {
-                        slab_mem[s].close();
-                        slab_mem[s] = null;
+        for(int y0 = 0; y0 < out_h; y0 += strip_rows) {
+            int batch_h = Math.min(strip_rows, out_h - y0);
+            for(int dy = 0; dy < batch_h; dy++) {
+                int y = y0 + dy;
+                int src_y = crop_y0 + y * downsample;
+                int slab_idx = src_y / rows_per_slab;
+                if( slab_idx > active_slab ) {
+                    // Synchronously unmap & free completed 32MB off-heap SharedMemory slabs as rows fault into final_panorama,
+                    // keeping physical RSS flat (~1.05x) instead of doubling!
+                    for(int s = active_slab; s < slab_idx; s++) {
+                        accum_slabs[s] = null;
+                        if( slab_mem[s] != null ) {
+                            slab_mem[s].close();
+                            slab_mem[s] = null;
+                        }
+                    }
+                    active_slab = slab_idx;
+                    transfer_slab = accum_slabs[active_slab].duplicate();
+                }
+                int src_row = (src_y % rows_per_slab) * panorama_width + crop_x0;
+                int dst_off = dy * out_w;
+                transfer_slab.position(src_row);
+                if( downsample == 1 ) {
+                    transfer_slab.get(strip_pixels, dst_off, out_w);
+                    for(int x = 0; x < out_w; x++) {
+                        int pk = strip_pixels[dst_off + x];
+                        strip_pixels[dst_off + x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
                     }
                 }
-                active_slab = slab_idx;
-                transfer_slab = accum_slabs[active_slab].duplicate();
-            }
-            int src_row = (src_y % rows_per_slab) * panorama_width + crop_x0;
-            transfer_slab.position(src_row);
-            transfer_slab.get(src_row_buf, 0, crop_w);
-            if( downsample == 1 ) {
-                for(int x = 0; x < out_w; x++) {
-                    int pk = row_pixels[x];
-                    row_pixels[x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
+                else {
+                    transfer_slab.get(src_row_buf, 0, crop_w);
+                    for(int x = 0; x < out_w; x++) {
+                        int pk = src_row_buf[x * downsample];
+                        strip_pixels[dst_off + x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
+                    }
                 }
             }
-            else {
-                for(int x = 0; x < out_w; x++) {
-                    int pk = src_row_buf[x * downsample];
-                    row_pixels[x] = ((pk & 0xFF000000) != 0) ? (pk | 0xFF000000) : 0xFF000000;
-                }
-            }
-            final_panorama.setPixels(row_pixels, 0, out_w, 0, y, out_w, 1);
+            final_panorama.setPixels(strip_pixels, 0, out_w, 0, y0, out_w, batch_h);
         }
 
+        // Release all remaining off-heap slabs BEFORE running post-stitch CA removal & gentle denoising
+        for(int s = 0; s < num_slabs; s++) {
+            accum_slabs[s] = null;
+            if( slab_mem[s] != null ) {
+                slab_mem[s].close();
+                slab_mem[s] = null;
+            }
+        }
+
+        final long enhance_start_ms = System.currentTimeMillis();
+        if( progress_listener != null ) {
+            progress_listener.onProgress("Enhancing");
+        }
+        enhancePanoramaBitmap(final_panorama, worker_pool_size);
+
         if( MyDebug.LOG ) {
+            long done_ms = System.currentTimeMillis();
             Log.d(TAG, "Super Panorama Spherical Map Engine complete: " + out_w + "x" + out_h +
-                    " (" + ((long) out_w * out_h / 1_000_000L) + "MP, downsample=" + downsample + ")");
+                    " (" + ((long) out_w * out_h / 1_000_000L) + "MP, downsample=" + downsample + ")" +
+                    " crop=" + (copy_start_ms - crop_start_ms) + "ms" +
+                    " copy=" + (enhance_start_ms - copy_start_ms) + "ms" +
+                    " enhance=" + (done_ms - enhance_start_ms) + "ms" +
+                    " total=" + (done_ms - render_start_ms) + "ms");
         }
         return final_panorama;
         }
         finally {
+            if( worker_pool != null ) {
+                worker_pool.shutdownNow();
+            }
             if( tile_mem != null ) {
                 tile_mem.close();
             }
@@ -4515,6 +5779,419 @@ public class PanoramaProcessor {
             }
             if( first_bmp != null && !first_bmp.isRecycled() ) {
                 first_bmp.recycle();
+            }
+        }
+    }
+
+    // Precomputed Gaussian range LUTs (0..256 scale) for gentle, detail-preserving YCbCr denoising
+    private static final int [] DENOISE_LUT_LUMA_Y = buildGaussianLut(9.0);
+    private static final int [] DENOISE_LUT_CHROMA_Y = buildGaussianLut(18.0);
+    private static final int [] DENOISE_LUT_CHROMA_C = buildGaussianLut(36.0);
+
+    private static int [] buildGaussianLut(double sigma) {
+        int [] lut = new int[512];
+        double inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        for(int d = 0; d < lut.length; d++) {
+            lut[d] = (int) Math.round(256.0 * Math.exp(-(d * d) * inv_2s2));
+        }
+        return lut;
+    }
+
+    /** Edge-guided lateral & axial Chromatic Aberration (CA) removal on an ARGB_8888 pixel strip.
+     *  Along high-contrast luminance boundaries, real CA-free optical blur keeps (R-G) and (B-G) strictly
+     *  inside the convex hull of the two homogeneous sides; chromatic dispersion causes color-difference
+     *  overshoot (purple/magenta, green/yellow, red/cyan fringes). Pulling only out-of-hull overshoot back
+     *  toward the neighboring sides' color-difference range while preserving exact luminance Y removes CA
+     *  cleanly without desaturating real colored objects or softening edges.
+     */
+    public static void removeChromaticAberrationStrip(int [] src, int [] dst, byte [] y_buf,
+                                                      int width, int total_rows, int y_start, int y_end) {
+        for(int y = y_start; y < y_end; y++) {
+            final int row_off = y * width;
+            if( y < 3 || y >= total_rows - 3 ) {
+                System.arraycopy(src, row_off, dst, row_off, width);
+                continue;
+            }
+            dst[row_off] = src[row_off];
+            dst[row_off + 1] = src[row_off + 1];
+            dst[row_off + 2] = src[row_off + 2];
+            dst[row_off + width - 3] = src[row_off + width - 3];
+            dst[row_off + width - 2] = src[row_off + width - 2];
+            dst[row_off + width - 1] = src[row_off + width - 1];
+
+            final int w2 = width << 1;
+            for(int x = 3; x < width - 3; x++) {
+                final int idx = row_off + x;
+                final int gx1 = (y_buf[idx + 1] & 0xFF) - (y_buf[idx - 1] & 0xFF);
+                final int gy1 = (y_buf[idx + width] & 0xFF) - (y_buf[idx - width] & 0xFF);
+                final int gx2 = (y_buf[idx + 2] & 0xFF) - (y_buf[idx - 2] & 0xFF);
+                final int gy2 = (y_buf[idx + w2] & 0xFF) - (y_buf[idx - w2] & 0xFF);
+
+                final int agx1 = Math.abs(gx1);
+                final int agy1 = Math.abs(gy1);
+                final int agx2 = Math.abs(gx2);
+                final int agy2 = Math.abs(gy2);
+                final int max_g = Math.max(Math.max(agx1, agy1), Math.max(agx2, agy2));
+                if( max_g < 28 ) {
+                    dst[idx] = src[idx];
+                    continue;
+                }
+
+                // Quantize edge normal to nearest principal axis (horizontal, vertical, or +-45 deg diagonal)
+                final int gx = gx1 + gx2;
+                final int gy = gy1 + gy2;
+                final int agx = Math.abs(gx);
+                final int agy = Math.abs(gy);
+                final int step_off;
+                if( agx >= (agy << 1) ) {
+                    step_off = 1;
+                }
+                else if( agy >= (agx << 1) ) {
+                    step_off = width;
+                }
+                else if( (gx ^ gy) >= 0 ) {
+                    step_off = width + 1;
+                }
+                else {
+                    step_off = width - 1;
+                }
+
+                // Pick the flatter (lower gradient) homogeneous reference pixel on each side at +-2..+-3 px
+                final int iA1 = idx - step_off;
+                final int iA2 = iA1 - step_off;
+                final int iA3 = iA2 - step_off;
+                final int gA2 = Math.abs((y_buf[iA1] & 0xFF) - (y_buf[iA2] & 0xFF));
+                final int gA3 = Math.abs((y_buf[iA2] & 0xFF) - (y_buf[iA3] & 0xFF));
+                final int iA = (gA3 <= gA2) ? iA3 : iA2;
+
+                final int iB1 = idx + step_off;
+                final int iB2 = iB1 + step_off;
+                final int iB3 = iB2 + step_off;
+                final int gB2 = Math.abs((y_buf[iB1] & 0xFF) - (y_buf[iB2] & 0xFF));
+                final int gB3 = Math.abs((y_buf[iB2] & 0xFF) - (y_buf[iB3] & 0xFF));
+                final int iB = (gB3 <= gB2) ? iB3 : iB2;
+
+                final int yc = y_buf[idx] & 0xFF;
+                final int yA = y_buf[iA] & 0xFF;
+                final int yB = y_buf[iB] & 0xFF;
+                final int side_contrast = Math.abs(yA - yB);
+                final boolean dark_backlit_twig = (Math.max(yA, yB) >= 145) && (Math.min(yA, yB) - yc >= 42);
+                if( side_contrast < 30 && !dark_backlit_twig ) {
+                    dst[idx] = src[idx];
+                    continue;
+                }
+
+                final int p0 = src[idx];
+                final int r0 = (p0 >>> 16) & 0xFF;
+                final int g0 = (p0 >>> 8) & 0xFF;
+                final int b0 = p0 & 0xFF;
+                final int dr0 = r0 - g0;
+                final int db0 = b0 - g0;
+
+                final int pA = src[iA];
+                final int gA = (pA >>> 8) & 0xFF;
+                final int drA = ((pA >>> 16) & 0xFF) - gA;
+                final int dbA = (pA & 0xFF) - gA;
+
+                final int pB = src[iB];
+                final int gB = (pB >>> 8) & 0xFF;
+                final int drB = ((pB >>> 16) & 0xFF) - gB;
+                final int dbB = (pB & 0xFF) - gB;
+
+                int min_dr = Math.min(drA, drB);
+                int max_dr = Math.max(drA, drB);
+                int min_db = Math.min(dbA, dbB);
+                int max_db = Math.max(dbA, dbB);
+                if( dark_backlit_twig ) {
+                    if( min_dr > 0 ) min_dr = 0;
+                    if( max_dr < 0 ) max_dr = 0;
+                    if( min_db > 0 ) min_db = 0;
+                    if( max_db < 0 ) max_db = 0;
+                }
+
+                final int dr_clamped = Math.max(min_dr - 3, Math.min(max_dr + 3, dr0));
+                final int db_clamped = Math.max(min_db - 3, Math.min(max_db + 3, db0));
+                if( dr_clamped == dr0 && db_clamped == db0 ) {
+                    dst[idx] = p0;
+                    continue;
+                }
+
+                final int eff_contrast = Math.max(max_g, side_contrast);
+                final int alpha = Math.min(230, ((eff_contrast - 28) * 230) / 48);
+                final int dr_new = dr0 + (((dr_clamped - dr0) * alpha + 128) >> 8);
+                final int db_new = db0 + (((db_clamped - db0) * alpha + 128) >> 8);
+
+                // Reconstruct RGB while keeping exact BT.601 luminance Y unchanged (zero softening)
+                final int y_scaled = 77 * r0 + 150 * g0 + 29 * b0;
+                int g_new = (y_scaled - 77 * dr_new - 29 * db_new + 128) >> 8;
+                int r_new = g_new + dr_new;
+                int b_new = g_new + db_new;
+                if( r_new < 0 ) r_new = 0; else if( r_new > 255 ) r_new = 255;
+                if( g_new < 0 ) g_new = 0; else if( g_new > 255 ) g_new = 255;
+                if( b_new < 0 ) b_new = 0; else if( b_new > 255 ) b_new = 255;
+                dst[idx] = 0xFF000000 | (r_new << 16) | (g_new << 8) | b_new;
+            }
+        }
+    }
+
+    /** Gentle, high-quality edge-preserving YCbCr denoiser on an ARGB_8888 pixel strip:
+     *  - Chroma (Cb/Cr): 13-tap 5x5 isotropic joint bilateral filter guided by luminance edges,
+     *    eliminating shadow/sky color blotches with zero color bleeding across edges.
+     *  - Luminance (Y): conservative 3x3 bilateral filter (tight sigma=9, shadow-adaptive 35..55% blend,
+     *    hard delta cap <= 7..10) so fine textures, foliage, and sharp edges stay crisp and natural.
+     */
+    public static void denoiseStripGentle(int [] src, int [] dst, byte [] y_buf, byte [] cb_buf, byte [] cr_buf,
+                                          int width, int total_rows, int y_start, int y_end, int dst_row_offset) {
+        final int [] lut_ly = DENOISE_LUT_LUMA_Y;
+        final int [] lut_cy = DENOISE_LUT_CHROMA_Y;
+        final int [] lut_cc = DENOISE_LUT_CHROMA_C;
+        final int w2 = width << 1;
+
+        for(int y = y_start; y < y_end; y++) {
+            final int src_row = y * width;
+            final int dst_row = (y - dst_row_offset) * width;
+            if( y < 2 || y >= total_rows - 2 ) {
+                System.arraycopy(src, src_row, dst, dst_row, width);
+                continue;
+            }
+            dst[dst_row] = src[src_row];
+            dst[dst_row + 1] = src[src_row + 1];
+            dst[dst_row + width - 2] = src[src_row + width - 2];
+            dst[dst_row + width - 1] = src[src_row + width - 1];
+
+            for(int x = 2; x < width - 2; x++) {
+                final int idx = src_row + x;
+                final int y0 = y_buf[idx] & 0xFF;
+                final int cb0 = cb_buf[idx];
+                final int cr0 = cr_buf[idx];
+
+                // Center pixel weight (256)
+                int yw_sum = 256;
+                int y_sum = y0 << 8;
+                int cw_sum = 256;
+                int cb_sum = cb0 << 8;
+                int cr_sum = cr0 << 8;
+
+                // 4 cardinal r=1 neighbors (spatial weight ~0.80 -> 204): luma + chroma
+                for(int k = 0; k < 4; k++) {
+                    final int n = (k == 0) ? (idx - 1) : (k == 1) ? (idx + 1) : (k == 2) ? (idx - width) : (idx + width);
+                    final int yn = y_buf[n] & 0xFF;
+                    final int cbn = cb_buf[n];
+                    final int crn = cr_buf[n];
+                    final int ady = Math.abs(yn - y0);
+                    final int wl = (204 * lut_ly[ady]) >> 8;
+                    yw_sum += wl;
+                    y_sum += wl * yn;
+
+                    final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
+                    final int wc = (204 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    cw_sum += wc;
+                    cb_sum += wc * cbn;
+                    cr_sum += wc * crn;
+                }
+
+                // 4 diagonal r=1 neighbors (spatial weight ~0.60 -> 154): luma + chroma
+                for(int k = 0; k < 4; k++) {
+                    final int n = (k == 0) ? (idx - width - 1) : (k == 1) ? (idx - width + 1) : (k == 2) ? (idx + width - 1) : (idx + width + 1);
+                    final int yn = y_buf[n] & 0xFF;
+                    final int cbn = cb_buf[n];
+                    final int crn = cr_buf[n];
+                    final int ady = Math.abs(yn - y0);
+                    final int wl = (154 * lut_ly[ady]) >> 8;
+                    yw_sum += wl;
+                    y_sum += wl * yn;
+
+                    final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
+                    final int wc = (154 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    cw_sum += wc;
+                    cb_sum += wc * cbn;
+                    cr_sum += wc * crn;
+                }
+
+                // 4 outer r=2 cardinal neighbors (spatial weight ~0.45 -> 115): chroma ONLY (preserves luma micro-detail)
+                for(int k = 0; k < 4; k++) {
+                    final int n = (k == 0) ? (idx - 2) : (k == 1) ? (idx + 2) : (k == 2) ? (idx - w2) : (idx + w2);
+                    final int yn = y_buf[n] & 0xFF;
+                    final int cbn = cb_buf[n];
+                    final int crn = cr_buf[n];
+                    final int ady = Math.abs(yn - y0);
+                    final int adc = Math.abs(cbn - cb0) + Math.abs(crn - cr0);
+                    final int wc = (115 * ((lut_cy[ady] * lut_cc[adc]) >> 8)) >> 8;
+                    cw_sum += wc;
+                    cb_sum += wc * cbn;
+                    cr_sum += wc * crn;
+                }
+
+                // Gentle, shadow-adaptive luminance delta (35% midtones/highlights, up to 55% deep shadows)
+                final int y_filt = (y_sum + (yw_sum >> 1)) / yw_sum;
+                final int dy_raw = y_filt - y0;
+                final int luma_str = (y0 >= 96) ? 90 : (140 - ((y0 * 50) / 96));
+                int dy = (dy_raw * luma_str + (dy_raw >= 0 ? 128 : -128)) / 256;
+                final int dy_cap = (y0 < 80) ? 10 : 7;
+                if( dy > dy_cap ) dy = dy_cap;
+                else if( dy < -dy_cap ) dy = -dy_cap;
+
+                // Clean edge-preserving chroma delta (76% midtones, 90% shadows)
+                final int cb_filt = (cb_sum >= 0) ? ((cb_sum + (cw_sum >> 1)) / cw_sum) : ((cb_sum - (cw_sum >> 1)) / cw_sum);
+                final int cr_filt = (cr_sum >= 0) ? ((cr_sum + (cw_sum >> 1)) / cw_sum) : ((cr_sum - (cw_sum >> 1)) / cw_sum);
+                final int chroma_str = (y0 < 96) ? 230 : 195;
+                final int dcb = ((cb_filt - cb0) * chroma_str) / 256;
+                final int dcr = ((cr_filt - cr0) * chroma_str) / 256;
+
+                final int p0 = src[idx];
+                if( dy == 0 && dcb == 0 && dcr == 0 ) {
+                    dst[dst_row + x] = p0;
+                }
+                else {
+                    int r = ((p0 >>> 16) & 0xFF) + dy + ((359 * dcr + 128) >> 8);
+                    int g = ((p0 >>> 8) & 0xFF) + dy - ((88 * dcb + 183 * dcr + 128) >> 8);
+                    int b = (p0 & 0xFF) + dy + ((454 * dcb + 128) >> 8);
+                    if( r < 0 ) r = 0; else if( r > 255 ) r = 255;
+                    if( g < 0 ) g = 0; else if( g > 255 ) g = 255;
+                    if( b < 0 ) b = 0; else if( b > 255 ) b = 255;
+                    dst[dst_row + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+
+    /** Applies multi-core edge-guided Chromatic Aberration removal + gentle YCbCr denoising in-place
+     *  on a panorama Bitmap using compact row-striped scratch buffers (zero extra full-image Bitmap).
+     */
+    public static void enhancePanoramaBitmap(final Bitmap bitmap, final int num_threads) {
+        if( bitmap == null || !bitmap.isMutable() ) {
+            return;
+        }
+        final int width = bitmap.getWidth();
+        final int height = bitmap.getHeight();
+        if( width < 10 || height < 10 ) {
+            return;
+        }
+
+        // Halo of 5 rows above & below each strip covers 3-px CA removal + 2-px chroma denoise with zero strip seams
+        final int HALO = 5;
+        final int STRIP_H = Math.max(32, Math.min(128, (2 * 1024 * 1024) / Math.max(1, width)));
+        final int max_buf_rows = STRIP_H + 2 * HALO;
+
+        final int [] strip_in = new int[width * max_buf_rows];
+        final int [] strip_ca = new int[width * max_buf_rows];
+        final int [] strip_out = new int[width * STRIP_H];
+        final byte [] y_buf = new byte[width * max_buf_rows];
+        final byte [] cb_buf = new byte[width * max_buf_rows];
+        final byte [] cr_buf = new byte[width * max_buf_rows];
+
+        final int threads = Math.max(1, Math.min(16, num_threads));
+        ExecutorService pool = (threads > 1) ? Executors.newFixedThreadPool(threads - 1) : null;
+        try {
+            // Preserve the last HALO unmodified rows of each strip so the next strip's top halo
+            // reads original source pixels rather than already-overwritten rows from bitmap!
+            final int [] prev_tail = new int[width * HALO];
+            int prev_tail_start_y = -1;
+            int prev_tail_count = 0;
+
+            for(int y0 = 0; y0 < height; y0 += STRIP_H) {
+                final int batch_h = Math.min(STRIP_H, height - y0);
+                final int read_y0 = Math.max(0, y0 - HALO);
+                final int read_y1 = Math.min(height, y0 + batch_h + HALO);
+                final int buf_rows = read_y1 - read_y0;
+                final int out_offset = y0 - read_y0; // local row index of y0 inside strip buffers
+
+                // Populate strip_in: use unmodified prev_tail rows for top halo, read fresh rows from bitmap for the rest
+                int fresh_y0 = read_y0;
+                if( prev_tail_count > 0 && read_y0 >= prev_tail_start_y && read_y0 < prev_tail_start_y + prev_tail_count ) {
+                    int copy_avail = (prev_tail_start_y + prev_tail_count) - read_y0;
+                    int copy_rows = Math.min(copy_avail, out_offset);
+                    if( copy_rows > 0 ) {
+                        int src_off = (read_y0 - prev_tail_start_y) * width;
+                        System.arraycopy(prev_tail, src_off, strip_in, 0, copy_rows * width);
+                        fresh_y0 = read_y0 + copy_rows;
+                    }
+                }
+                int fresh_rows = read_y1 - fresh_y0;
+                if( fresh_rows > 0 ) {
+                    bitmap.getPixels(strip_in, (fresh_y0 - read_y0) * width, width, 0, fresh_y0, width, fresh_rows);
+                }
+
+                // Save unmodified bottom halo rows of the current output batch before bitmap is overwritten
+                int tail_y0 = Math.max(read_y0, y0 + batch_h - HALO);
+                int tail_rows = (y0 + batch_h) - tail_y0;
+                if( tail_rows > 0 ) {
+                    System.arraycopy(strip_in, (tail_y0 - read_y0) * width, prev_tail, 0, tail_rows * width);
+                    prev_tail_start_y = tail_y0;
+                    prev_tail_count = tail_rows;
+                }
+
+                // Step 1: Extract luminance Y for CA edge detection across all loaded rows (parallel)
+                final AtomicInteger next_y1 = new AtomicInteger(0);
+                runParallel(pool, Math.min(threads, buf_rows), () -> {
+                    for(;;) {
+                        int r0 = next_y1.getAndAdd(8);
+                        if( r0 >= buf_rows ) break;
+                        int r1 = Math.min(buf_rows, r0 + 8);
+                        for(int r = r0; r < r1; r++) {
+                            int off = r * width;
+                            for(int x = 0; x < width; x++) {
+                                int p = strip_in[off + x];
+                                y_buf[off + x] = (byte) ((77 * ((p >>> 16) & 0xFF) + 150 * ((p >>> 8) & 0xFF) + 29 * (p & 0xFF) + 128) >> 8);
+                            }
+                        }
+                    }
+                });
+
+                // Step 2: Edge-guided Chromatic Aberration removal across [out_offset - 2 .. out_offset + batch_h + 2]
+                final int ca_y0 = Math.max(0, out_offset - 2);
+                final int ca_y1 = Math.min(buf_rows, out_offset + batch_h + 2);
+                final int ca_rows = ca_y1 - ca_y0;
+                final AtomicInteger next_ca = new AtomicInteger(ca_y0);
+                runParallel(pool, Math.min(threads, ca_rows), () -> {
+                    for(;;) {
+                        int r0 = next_ca.getAndAdd(8);
+                        if( r0 >= ca_y1 ) break;
+                        int r1 = Math.min(ca_y1, r0 + 8);
+                        removeChromaticAberrationStrip(strip_in, strip_ca, y_buf, width, buf_rows, r0, r1);
+                    }
+                });
+
+                // Step 3: Extract Y, Cb, Cr from CA-cleaned strip across [ca_y0 .. ca_y1] (parallel)
+                final AtomicInteger next_ycc = new AtomicInteger(ca_y0);
+                runParallel(pool, Math.min(threads, ca_rows), () -> {
+                    for(;;) {
+                        int r0 = next_ycc.getAndAdd(8);
+                        if( r0 >= ca_y1 ) break;
+                        int r1 = Math.min(ca_y1, r0 + 8);
+                        for(int r = r0; r < r1; r++) {
+                            int off = r * width;
+                            for(int x = 0; x < width; x++) {
+                                int p = strip_ca[off + x];
+                                int rv = (p >>> 16) & 0xFF;
+                                int gv = (p >>> 8) & 0xFF;
+                                int bv = p & 0xFF;
+                                y_buf[off + x] = (byte) ((77 * rv + 150 * gv + 29 * bv + 128) >> 8);
+                                cb_buf[off + x] = (byte) ((-43 * rv - 85 * gv + 128 * bv) >> 8);
+                                cr_buf[off + x] = (byte) ((128 * rv - 107 * gv - 21 * bv) >> 8);
+                            }
+                        }
+                    }
+                });
+
+                // Step 4: Gentle edge-preserving YCbCr denoising across output batch [out_offset .. out_offset + batch_h]
+                final int den_y1 = out_offset + batch_h;
+                final AtomicInteger next_den = new AtomicInteger(out_offset);
+                runParallel(pool, Math.min(threads, batch_h), () -> {
+                    for(;;) {
+                        int r0 = next_den.getAndAdd(8);
+                        if( r0 >= den_y1 ) break;
+                        int r1 = Math.min(den_y1, r0 + 8);
+                        denoiseStripGentle(strip_ca, strip_out, y_buf, cb_buf, cr_buf, width, buf_rows, r0, r1, out_offset);
+                    }
+                });
+
+                bitmap.setPixels(strip_out, 0, width, 0, y0, width, batch_h);
+            }
+        }
+        finally {
+            if( pool != null ) {
+                pool.shutdownNow();
             }
         }
     }
@@ -4567,7 +6244,7 @@ public class PanoramaProcessor {
                     return bmp;
                 }
             };
-            Bitmap result = renderSuperPanorama(source, null, panorama_pics_per_screen, 0.0f, camera_angle_y, crop, grid_cols, grid_rows, 1.0f);
+            Bitmap result = renderSuperPanorama(source, null, panorama_pics_per_screen, 0.0f, camera_angle_y, crop, grid_cols, grid_rows, 1.0f, false, true, null);
             for(Bitmap bmp : bitmaps) {
                 if( bmp != null && bmp != result ) {
                     bmp.recycle();

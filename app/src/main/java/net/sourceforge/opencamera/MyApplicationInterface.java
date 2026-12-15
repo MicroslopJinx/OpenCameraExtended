@@ -538,32 +538,14 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     public static int computePanoramaMaxCaptureWidth(boolean is_super_panorama, long total_mem_bytes) {
         final long GB = 1024L * 1024L * 1024L;
         if( is_super_panorama ) {
-            if( total_mem_bytes >= 7L * GB ) {
-                return 8192; // unlocks 16MP-50MP (e.g. 8160x6120) sensors on 8GB-12GB+ devices
-            }
-            else if( total_mem_bytes >= 5L * GB ) {
-                return 6144; // unlocks up to ~28MP sensors on 6GB devices
-            }
-            return 4160;
+            // On 8GB+ devices allow up to ~24MP fast/burst 4:3 streams (5800px wide) while still blocking
+            // slow 50MP quad-bayer remosaic streams (~8000px); keep 12MP (4160px) on lower-RAM devices.
+            return (total_mem_bytes >= 7L * GB) ? 5800 : 4160;
         }
         else {
             // 1D panorama decodes multiple frames simultaneously; allow 16MP 4:3 (4640px) on 8GB+ devices
             return (total_mem_bytes >= 7L * GB) ? 4640 : 4160;
         }
-    }
-
-    public static float computeAutoSuperPanoramaResolutionScale(long total_mem_bytes) {
-        final long GB = 1024L * 1024L * 1024L;
-        if( total_mem_bytes >= 10L * GB ) {
-            return 2.0f; // 12GB+ flagships (e.g. Galaxy S24+): 2x linear (4x pixel density)
-        }
-        else if( total_mem_bytes >= 7L * GB ) {
-            return 1.75f; // 8GB devices: ~3x pixel density
-        }
-        else if( total_mem_bytes >= 5L * GB ) {
-            return 1.4f; // 6GB devices: ~2x pixel density
-        }
-        return 1.0f;
     }
 
     public long getSystemTotalMemoryBytes() {
@@ -651,10 +633,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         boolean is_super = (getPhotoMode() == PhotoMode.SuperPanorama);
         long total_mem = getSystemTotalMemoryBytes();
         int max_w = computePanoramaMaxCaptureWidth(is_super, total_mem);
-        String res_pref = sharedPreferences.getString(PreferenceKeys.SuperPanoramaResolutionPreferenceKey, "auto");
-        // In Extreme (2.5x) mode, also unlock non-burst remosaic 50MP+ streams if exposed by Camera2
-        boolean prefer_fast = is_super && !"2.5".equals(res_pref);
-        return choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false), max_w, prefer_fast);
+        return choosePanoramaResolution(main_activity.getPreview().getSupportedPictureSizes(false), max_w, is_super);
     }
 
     @Override
@@ -756,6 +735,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         else if( photo_mode == PhotoMode.HDR )
             return 100;
         else if( photo_mode == PhotoMode.NoiseReduction )
+            return 100;
+        else if( photo_mode == PhotoMode.Panorama || photo_mode == PhotoMode.SuperPanorama )
             return 100;
 
         if( getImageFormatPref() != ImageSaver.Request.ImageFormat.STD )
@@ -2070,9 +2051,15 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         drawPreview.onContinuousFocusMove(start);
     }
 
+    private boolean isFrontFacingCamera() {
+        return main_activity.getPreview().getCameraController() != null &&
+                main_activity.getPreview().getCameraController().getFacing() == CameraController.Facing.FACING_FRONT;
+    }
+
     void startPanorama() {
         if( MyDebug.LOG )
             Log.d(TAG, "startPanorama");
+        gyroSensor.setFrontFacing(isFrontFacingCamera());
         gyroSensor.startRecording();
         n_panorama_pics = 0;
         panorama_pic_accepted = false;
@@ -2085,6 +2072,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         // taking the photo will end up calling MainUI.showGUI(), which will hide the other on-screen icons
 
         if( getPhotoMode() == PhotoMode.SuperPanorama ) {
+            // Leave AE/AWB unlocked so bright skies & dark shadows aren't clipped at capture;
+            // PanoramaProcessor equalizes multi-EV exposure & WB differences seamlessly during stitching.
             main_activity.getMainUI().showGUI();
             setNextPanoramaPoint(false);
         }
@@ -2163,8 +2152,9 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             // the shorter sensor dimension (camera_angle_y), and vertical pitch spans the longer dimension (camera_angle_x).
             float horiz_fov_deg = Math.min(camera_angle_x, camera_angle_y);
             float vert_fov_deg = Math.max(camera_angle_x, camera_angle_y);
-            float step_angle_x = horiz_fov_deg / super_panorama_pics_per_screen;
-            float step_angle_y = vert_fov_deg / super_panorama_pics_per_screen;
+            float pics_per_screen = computeSuperPanoramaPicsPerScreen(camera_angle_x, camera_angle_y);
+            float step_angle_x = horiz_fov_deg / pics_per_screen;
+            float step_angle_y = vert_fov_deg / pics_per_screen;
 
             float angle_x_deg = (c - c_mid) * step_angle_x;
             float angle_y_deg = (r_mid - r) * step_angle_y;
@@ -2172,9 +2162,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             float rad_x = (float) Math.toRadians(angle_x_deg);
             float rad_y = (float) Math.toRadians(angle_y_deg);
 
+            float z_sign = isFrontFacingCamera() ? 1.0f : -1.0f;
             float x = (float) (Math.sin(rad_x) * Math.cos(rad_y));
             float y = (float) Math.sin(rad_y);
-            float z = (float) (-Math.cos(rad_x) * Math.cos(rad_y));
+            float z = (float) (z_sign * Math.cos(rad_x) * Math.cos(rad_y));
 
             setNextPanoramaPoint(x, y, z);
             return;
@@ -2198,15 +2189,16 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         if( n_panorama_pics > 1 && !panorama_dir_left_to_right ) {
             angle_rad = - angle_rad; // for right-to-left
         }
+        float z_sign = isFrontFacingCamera() ? 1.0f : -1.0f;
         float x = (float) Math.sin(angle_rad);
-        float z = (float) -Math.cos(angle_rad);
+        float z = (float) (z_sign * Math.cos(angle_rad));
         setNextPanoramaPoint(x, 0.0f, z);
 
         if( n_panorama_pics == 1 ) {
             // also set target for right-to-left
             angle_rad = - angle_rad;
             x = (float) Math.sin(angle_rad);
-            z = (float) -Math.cos(angle_rad);
+            z = (float) (z_sign * Math.cos(angle_rad));
             gyroSensor.addTarget(x, 0.0f, z);
             drawPreview.addGyroDirectionMarker(x, 0.0f, z);
         }
@@ -2279,6 +2271,26 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return super_panorama_pics_per_screen;
     }
 
+    /** Computes FOV-adaptive Super Panorama tile density (pics per screen).
+     *  Keeps telephoto lenses (3x+, max FOV <= 32 deg) at the baseline 2.2 pics/screen, while spacing
+     *  dots closer together for wider lenses (1x ~70 deg, 0.6x ~102 deg) so the per-tile angular step
+     *  stays <= ~18 deg, grids stay comfortable to aim, and wide-angle edge distortion is avoided.
+     */
+    public static float computeSuperPanoramaPicsPerScreen(float camera_angle_x_deg, float camera_angle_y_deg) {
+        float max_fov = Math.max(camera_angle_x_deg, camera_angle_y_deg);
+        if( max_fov <= 0.0f ) {
+            return super_panorama_pics_per_screen;
+        }
+        final float baseline = super_panorama_pics_per_screen; // 2.2f
+        final float ref_fov = 32.0f;
+        if( max_fov <= ref_fov ) {
+            return baseline;
+        }
+        float ramp = baseline + (max_fov - ref_fov) * (1.70f / 38.0f);
+        float cap_by_max_step = max_fov / 18.0f;
+        return Math.min(6.5f, Math.max(baseline, Math.max(ramp, cap_by_max_step)));
+    }
+
     public float getPanoramaMaxAnglePref() {
         String pref_val = sharedPreferences.getString(PreferenceKeys.PanoramaMaxAnglePreferenceKey, "360");
         try {
@@ -2323,20 +2335,6 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         return current + " / " + total;
     }
 
-    public float getSuperPanoramaResolutionScalePref() {
-        String val = sharedPreferences.getString(PreferenceKeys.SuperPanoramaResolutionPreferenceKey, "auto");
-        if( "auto".equals(val) ) {
-            return computeAutoSuperPanoramaResolutionScale(getSystemTotalMemoryBytes());
-        }
-        try {
-            float scale = Float.parseFloat(val);
-            return Math.max(1.0f, Math.min(3.0f, scale));
-        }
-        catch(NumberFormatException e) {
-            return computeAutoSuperPanoramaResolutionScale(getSystemTotalMemoryBytes());
-        }
-    }
-
     public boolean isPanoramaWebpOverLimit() {
         PhotoMode photo_mode = getPhotoMode();
         if( photo_mode != PhotoMode.Panorama && photo_mode != PhotoMode.SuperPanorama )
@@ -2353,13 +2351,21 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
             int cols = grid.first;
             int rows = grid.second;
-            float res_scale = getSuperPanoramaResolutionScalePref();
-            int portrait_w = Math.round(Math.min(size.width, size.height) * res_scale);
-            int portrait_h = Math.round(Math.max(size.width, size.height) * res_scale);
-            int step_w = (int)(portrait_w / super_panorama_pics_per_screen);
-            int step_h = (int)(portrait_h / super_panorama_pics_per_screen);
+            int portrait_w = Math.min(size.width, size.height);
+            int portrait_h = Math.max(size.width, size.height);
+            float camera_angle_x = main_activity.getPreview().getEffectiveViewAngleX(false);
+            float camera_angle_y = main_activity.getPreview().getEffectiveViewAngleY(false);
+            float pics_per_screen = computeSuperPanoramaPicsPerScreen(camera_angle_x, camera_angle_y);
+            int step_w = (int)(portrait_w / pics_per_screen);
+            int step_h = (int)(portrait_h / pics_per_screen);
             int est_w = (cols - 1) * step_w + portrait_w;
             int est_h = (rows - 1) * step_h + portrait_h;
+            long est_px = (long) est_w * (long) est_h;
+            if( est_px > 150_000_000L ) {
+                double s = Math.sqrt(150_000_000.0 / est_px);
+                est_w = (int) Math.round(est_w * s);
+                est_h = (int) Math.round(est_h * s);
+            }
             return est_w > 16383 || est_h > 16383;
         }
 
@@ -3885,12 +3891,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                         Pair<Integer, Integer> grid = getSuperPanoramaGridPref();
                         imageSaver.getImageBatchRequest().super_panorama_cols = grid.first;
                         imageSaver.getImageBatchRequest().super_panorama_rows = grid.second;
-                        imageSaver.getImageBatchRequest().super_panorama_resolution_scale = getSuperPanoramaResolutionScalePref();
                     }
                     else {
                         imageSaver.getImageBatchRequest().super_panorama_cols = 0;
                         imageSaver.getImageBatchRequest().super_panorama_rows = 0;
-                        imageSaver.getImageBatchRequest().super_panorama_resolution_scale = 1.0f;
                     }
                 }
             }
